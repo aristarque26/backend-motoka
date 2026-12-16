@@ -4,152 +4,168 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\Succursale;
+use App\Models\User;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class SuccursaleController extends Controller
 {
     public function __construct()
     {
-        $this->middleware('auth:sanctum');
+        $this->middleware('role:superAdmin,adminAgence')->except(['index', 'show']);
+        $this->middleware('role:superAdmin,adminAgence,adminSuccursale')->only(['index', 'show']);
+    }
+
+    private function scope(Request $request)
+    {
+        $user = $request->user();
+        $query = Succursale::query();
+        if ($user->role_enum !== 'superAdmin') {
+            abort_unless($user->Idagence, 403);
+            $query->where('Idagence', $user->Idagence);
+            if ($user->role_enum === 'adminSuccursale') {
+                $query->whereKey($user->Idsuccursale ?? 0);
+            }
+        }
+
+        return $query;
     }
 
     public function index(Request $request)
     {
-        try {
-            $user = $request->user();
-            $query = Succursale::with('manager');
-
-            if ($user->role_enum !== 'superAdmin') {
-                $query->where('Idagence', $user->Idagence);
-            }
-
-            return response()->json([
-                'success' => true,
-                'data' => $query->get()
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
+        $filters = $request->validate([
+            'Idagence' => 'nullable|integer|min:1',
+            'q' => 'nullable|string|max:100',
+        ]);
+        $query = $this->scope($request)->with(['agence:Idagence,nom', 'manager:id,name,Idagence']);
+        if (isset($filters['Idagence'])) {
+            $query->where('Idagence', $filters['Idagence']);
         }
+        if (isset($filters['q'])) {
+            $like = '%'.$filters['q'].'%';
+            $query->where(fn ($q) => $q->where('nom', 'like', $like)
+                ->orWhere('ville', 'like', $like)->orWhere('telephone', 'like', $like));
+        }
+
+        $page = $query->latest('Idsuccursale')->paginate(15)->withQueryString();
+        foreach ($page as $branch) {
+            $this->filterManager($branch);
+        }
+
+        return $page;
+    }
+
+    private function filterManager(Succursale $branch): void
+    {
+        if ($branch->manager && $branch->manager->Idagence !== $branch->Idagence) {
+            $branch->setRelation('manager', null);
+        }
+    }
+
+    public function show(Request $request, $id)
+    {
+        $branch = $this->scope($request)->findOrFail($id);
+        $branch->load([
+            'agence:Idagence,nom', 'manager:id,name,Idagence',
+            'users' => fn ($q) => $q->where('Idagence', $branch->Idagence)
+                ->select('id', 'name', 'role_enum', 'Idsuccursale'),
+            'vehicules' => fn ($q) => $q->where('Idagence', $branch->Idagence)
+                ->select('Idvehicule', 'immatriculation', 'statut_enum', 'Idsuccursale'),
+        ]);
+        $this->filterManager($branch);
+        $courses = DB::table('courses')->where('Idagence', $branch->Idagence)
+            ->where('Idsuccursale', $branch->getKey());
+        $branch->courses_count = $courses->count();
+        $branch->courses = $courses->latest('Idcource')->limit(10)->get(['Idcource', 'nomCourse', 'statut_enum']);
+
+        return $branch;
+    }
+
+    private function candidates(int $agency, ?int $branch)
+    {
+        return User::where('Idagence', $agency)->where('role_enum', 'adminSuccursale')
+            ->where('est_actif', true)
+            ->where(function ($q) use ($branch) {
+                $q->whereNull('Idsuccursale');
+                if ($branch) {
+                    $q->orWhere('Idsuccursale', $branch);
+                }
+            })
+            ->whereNotIn('id', Succursale::select('Idmanager')->whereNotNull('Idmanager')
+                ->when($branch, fn ($q) => $q->where('Idsuccursale', '!=', $branch)));
+    }
+
+    public function managers(Request $request)
+    {
+        $data = $request->validate(['Idagence' => 'required|integer', 'Idsuccursale' => 'nullable|integer']);
+        $agency = (int) $data['Idagence'];
+        abort_unless($request->user()->role_enum === 'superAdmin' || $agency === $request->user()->Idagence, 403);
+        if (isset($data['Idsuccursale'])) {
+            $this->scope($request)->where('Idagence', $agency)->findOrFail($data['Idsuccursale']);
+        }
+
+        return $this->candidates($agency, $data['Idsuccursale'] ?? null)->orderBy('name')->get(['id', 'name', 'email']);
+    }
+
+    private function saveBranch(Request $request, $id = null)
+    {
+        $branch = $id ? $this->scope($request)->lockForUpdate()->findOrFail($id) : new Succursale();
+        $required = $id ? 'sometimes|required' : 'required';
+        $data = $request->validate([
+            'nom' => "$required|string|max:100",
+            'ville' => "$required|string|max:100",
+            'adresse' => "$required|string|max:255",
+            'telephone' => "$required|string|max:50",
+            'Idmanager' => 'nullable|integer|min:1',
+            'Idagence' => $id ? 'prohibited' : 'sometimes|required|integer|exists:agences,Idagence',
+        ]);
+        if (!$id) {
+            $agency = $request->user()->role_enum === 'superAdmin' ? ($data['Idagence'] ?? null) : $request->user()->Idagence;
+            abort_unless($agency, 422, 'Agence obligatoire.');
+            abort_if(isset($data['Idagence']) && (int) $data['Idagence'] !== (int) $agency, 403);
+            $branch->Idagence = (int) $agency;
+        }
+        unset($data['Idagence']);
+        $manager = null;
+        if (isset($data['Idmanager']) && (int) $data['Idmanager'] !== $branch->Idmanager) {
+            $manager = $this->candidates($branch->Idagence, $branch->getKey())->lockForUpdate()->find($data['Idmanager']);
+            if (!$manager) {
+                throw ValidationException::withMessages(['Idmanager' => 'Ce responsable est indisponible pour cette succursale.']);
+            }
+        }
+        $branch->fill($data)->save();
+        // Retirer la responsabilité ne supprime pas le rattachement du personnel.
+        if ($manager) {
+            $manager->update(['Idsuccursale' => $branch->getKey()]);
+        }
+
+        return response()->json($branch, $id ? 200 : 201);
     }
 
     public function store(Request $request)
     {
-        $user = $request->user();
-        if (!in_array($user->role_enum, ['superAdmin', 'adminAgence'])) {
-            return response()->json(['message' => 'Non autorisé'], 403);
-        }
+        return DB::transaction(fn () => $this->saveBranch($request));
+    }
 
-        $validator = Validator::make($request->all(), [
-            'nom' => 'required|string|max:100',
-            'ville' => 'required|string|max:100',
-            'adresse' => 'required|string|max:255',
-            'telephone' => 'required|string|max:50',
-            'Idmanager' => 'nullable|exists:users,id',
-            'Idagence' => $user->role_enum === 'superAdmin' ? 'required|exists:agences,Idagence' : 'nullable',
-        ]);
+    public function update(Request $request, $id)
+    {
+        return DB::transaction(fn () => $this->saveBranch($request, $id));
+    }
 
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        $agenceId = $user->role_enum === 'superAdmin' ? $request->Idagence : $user->Idagence;
-
-        // --- VÉRIFICATION DES LIMITES DU PLAN (DYNAMIQUE) ---
-        $agence = \App\Models\Agence::findOrFail($agenceId);
-        $currentCount = Succursale::where('Idagence', $agenceId)->count();
-        
-        $plan = $agence->plan_enum ?: 'starter';
-        
-        // Chercher les limites dans la table abonnements via le slug
-        $abonnement = \App\Models\Abonnement::where('slug', $plan)->first();
-        $max = $abonnement ? $abonnement->max_succursales : 3;
-
-        if ($currentCount >= $max) {
-            return response()->json([
-                'message' => "Limite de succursales atteinte pour votre plan ({$plan}). Maximum autorisé : {$max}."
-            ], 403);
-        }
-        // ----------------------------------------------------
-
-        $succursale = Succursale::create(array_merge(
-            $validator->validated(),
-            ['Idagence' => $agenceId]
-        ));
-
-        // Si un manager est assigné, on met à jour son profil
-        if ($request->Idmanager) {
-            $manager = \App\Models\User::find($request->Idmanager);
-            if ($manager && $manager->Idagence === $agenceId) {
-                $manager->update([
-                    'Idsuccursale' => $succursale->Idsuccursale,
-                    'role_enum' => 'adminSuccursale'
-                ]);
+    public function destroy(Request $request, $id)
+    {
+        return DB::transaction(function () use ($request, $id) {
+            $branch = $this->scope($request)->lockForUpdate()->findOrFail($id);
+            $linked = $branch->Idmanager || DB::table('itineraries')->where('Idsuccursale', $id)
+                ->orWhere('Idsuccursale_depart', $id)->orWhere('Idsuccursale_arrivee', $id)->exists();
+            foreach (['users', 'vehicules', 'courses', 'colis', 'depenses', 'transactions_finances'] as $table) {
+                $linked = $linked || DB::table($table)->where('Idsuccursale', $id)->exists();
             }
-        }
+            abort_if($linked, 409, 'Des données sont encore rattachées à cette succursale.');
+            $branch->delete();
 
-        return response()->json($succursale, 201);
-    }
-
-    public function show(Succursale $succursale)
-    {
-        $user = auth()->user();
-        if ($user->role_enum !== 'superAdmin' && $succursale->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Non autorisé'], 403);
-        }
-
-        return response()->json($succursale->load('manager', 'vehicules', 'users'));
-    }
-
-    public function update(Request $request, Succursale $succursale)
-    {
-        $user = $request->user();
-        if ($user->role_enum !== 'superAdmin' && $succursale->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Non autorisé'], 403);
-        }
-
-        $validator = Validator::make($request->all(), [
-            'nom' => 'sometimes|string|max:100',
-            'ville' => 'sometimes|string|max:100',
-            'adresse' => 'sometimes|string|max:255',
-            'telephone' => 'sometimes|string|max:50',
-            'Idmanager' => 'nullable|exists:users,id',
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        $oldManagerId = $succursale->Idmanager;
-        $succursale->update($validator->validated());
-
-        // Si le manager a changé
-        if ($request->has('Idmanager') && $request->Idmanager != $oldManagerId) {
-            // Ancien manager : on peut éventuellement réinitialiser son rôle ou le laisser tel quel
-            // Nouveau manager
-            if ($request->Idmanager) {
-                $newManager = \App\Models\User::find($request->Idmanager);
-                if ($newManager && $newManager->Idagence === $succursale->Idagence) {
-                    $newManager->update([
-                        'Idsuccursale' => $succursale->Idsuccursale,
-                        'role_enum' => 'adminSuccursale'
-                    ]);
-                }
-            }
-        }
-
-        return response()->json($succursale);
-    }
-
-    public function destroy(Succursale $succursale)
-    {
-        $user = auth()->user();
-        if ($user->role_enum !== 'superAdmin' && $succursale->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Non autorisé'], 403);
-        }
-
-        $succursale->delete();
-
-        return response()->json(['message' => 'Succursale supprimée']);
+            return response()->noContent();
+        });
     }
 }

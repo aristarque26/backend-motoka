@@ -14,7 +14,10 @@ class Passager extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
+    protected $hidden = ['reference'];
+
     protected $fillable = [
+        'reference', 'tarif_unitaire',
         'nomPassager',
         'telephone',
         'nombre_sieges',
@@ -25,6 +28,9 @@ class Passager extends Model
     ];
 
     protected $casts = [
+        'tarif_unitaire' => 'decimal:2',
+        'annule_le' => 'datetime',
+        'nombre_sieges' => 'integer',
         'tarif_paye' => 'decimal:2',
     ];
 

@@ -41,6 +41,39 @@ class Agence extends Model
         'config_commission_defaut' => 'decimal:2',
     ];
 
+    public function consumption(): array
+    {
+        return [
+            'succursales' => $this->succursales()->count(),
+            'vehicules' => $this->vehicules()->count(),
+            'utilisateurs' => $this->users()->count(),
+        ];
+    }
+
+    public function recordSubscription(string $action, ?string $price = null, ?string $currency = null): void
+    {
+        \Illuminate\Support\Facades\DB::table('historique_abonnements')->insert([
+            'Idagence' => $this->getKey(),
+            'user_id' => auth()->id(),
+            'action' => $action,
+            'plan' => $this->plan_enum,
+            'expiration' => $this->ExpirationDate?->toDateString(),
+            'tarif' => $price,
+            'devise' => $currency,
+            'created_at' => now(),
+        ]);
+    }
+
+    public function applyPlan(array $data): void
+    {
+        $this->fill($data);
+        $action = $this->isDirty('plan_enum') ? 'formule' : ($this->isDirty('ExpirationDate') ? 'expiration' : null);
+        $this->save();
+        if ($action) {
+            $this->recordSubscription($action);
+        }
+    }
+
     // Relations
     public function succursales()
     {
@@ -60,6 +93,11 @@ class Agence extends Model
     public function chauffeurs()
     {
         return $this->hasMany(Chauffeur::class, 'Idagence', 'Idagence');
+    }
+
+    public function courses()
+    {
+        return $this->hasMany(Course::class, 'Idagence', 'Idagence');
     }
 
     public function users()

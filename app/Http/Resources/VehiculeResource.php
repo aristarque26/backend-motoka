@@ -37,6 +37,7 @@ class VehiculeResource extends JsonResource
             'proprietaire_type' => $this->proprietaire_type,
             'Idchauffeur' => $this->Idchauffeur,
             'proprietaire' => $this->whenLoaded('proprietaire'),
+            'commission_fixe_course' => $this->commission_fixe_course,
             'agence_id' => $this->Idagence,
             'agence' => new AgenceResource($this->whenLoaded('agence')),
             'succursale_id' => $this->Idsuccursale,

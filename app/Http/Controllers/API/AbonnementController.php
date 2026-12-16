@@ -4,77 +4,86 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\Abonnement;
+use App\Models\Agence;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\DB;
 
 class AbonnementController extends Controller
 {
     public function __construct()
     {
-        $this->middleware('auth:sanctum');
+        $this->middleware('role:superAdmin')->only(['update', 'renew']);
     }
 
-    /**
-     * Lister tous les plans (ouvert à tous les authentifiés pour info)
-     */
     public function index()
     {
-        try {
-            $plans = Abonnement::all();
-            return response()->json($plans);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        return Abonnement::orderBy('prix_mensuel')->get();
     }
 
-    /**
-     * Voir un plan spécifique
-     */
     public function show($id)
     {
-        try {
-            $plan = Abonnement::findOrFail($id);
-            return response()->json($plan);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 404);
-        }
+        return Abonnement::findOrFail($id);
     }
 
-    /**
-     * Mettre à jour les limites d'un plan (super_admin uniquement)
-     */
     public function update(Request $request, $id)
     {
-        try {
-            $user = $request->user();
-            if ($user->role_enum !== 'superAdmin') {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
+        $plan = Abonnement::findOrFail($id);
+        $data = $request->validate([
+            'description' => 'sometimes|required|string|max:50',
+            'prix_mensuel' => 'sometimes|required|numeric|decimal:0,2|min:0|max:9999999999999.99',
+            'prix_annuel' => 'sometimes|required|numeric|decimal:0,2|min:0|max:9999999999999.99',
+            'max_succursales' => 'sometimes|required|integer|min:0|max:2147483647',
+            'max_vehicules' => 'sometimes|required|integer|min:0|max:2147483647',
+            'max_utilisateurs' => 'sometimes|required|integer|min:1|max:2147483647',
+        ]);
+        $plan->update($data);
 
-            $plan = Abonnement::findOrFail($id);
+        return ['success' => true, 'data' => $plan->refresh()];
+    }
 
-            $validator = Validator::make($request->all(), [
-                'description' => 'sometimes|string',
-                'prix_mensuel' => 'sometimes|numeric',
-                'prix_annuel' => 'sometimes|numeric',
-                'max_succursales' => 'sometimes|integer',
-                'max_vehicules' => 'sometimes|integer',
-                'max_utilisateurs' => 'sometimes|integer',
-            ]);
+    public function summary(Request $request, int $id)
+    {
+        $user = $request->user();
+        abort_unless($user->role_enum === 'superAdmin' ||
+            ($user->role_enum === 'adminAgence' && (int) $user->Idagence === $id), 403);
 
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
+        $agency = Agence::findOrFail($id);
+        $expiry = $agency->ExpirationDate;
+        return [
+            'agence' => $agency->only(['Idagence', 'nom', 'statut_enum']),
+            'plan' => Abonnement::where('slug', $agency->plan_enum)->firstOrFail(),
+            'expiration' => $expiry?->toDateString(),
+            'expire' => $expiry && $expiry->lt(today()),
+            'usage' => $agency->consumption(),
+            'historique' => DB::table('historique_abonnements')->where('Idagence', $id)
+                ->latest('id')->limit(20)->get(['id', 'action', 'plan', 'expiration', 'tarif', 'devise', 'created_at']),
+        ];
+    }
 
-            $plan->update($request->all());
+    public function renew(Request $request, int $id)
+    {
+        $data = $request->validate([
+            'periode' => 'required|in:mensuel,annuel',
+            'expiration' => 'present|nullable|date_format:Y-m-d',
+            'plan' => 'required|string',
+            'tarif' => 'required|numeric',
+        ]);
 
-            return response()->json([
-                'success' => true,
-                'message' => "Le plan {$plan->nomAgence} a été mis à jour avec succès.",
-                'data' => $plan
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        return DB::transaction(function () use ($data, $id) {
+            $agency = Agence::lockForUpdate()->findOrFail($id);
+            $plan = Abonnement::where('slug', $agency->plan_enum)->lockForUpdate()->firstOrFail();
+            $price = $plan->{'prix_'.$data['periode']};
+            $expiry = $agency->ExpirationDate;
+            abort_if($data['expiration'] !== $expiry?->toDateString() || $data['plan'] !== $plan->slug ||
+                (float) $data['tarif'] !== (float) $price, 409, 'Abonnement modifié. Actualisez avant de confirmer.');
+
+            $start = $expiry && $expiry->gt(today()) ? $expiry->startOfDay() : today();
+            $agency->ExpirationDate = $start->addMonthsNoOverflow($data['periode'] === 'annuel' ? 12 : 1);
+            $agency->IdAbonnement = $plan->getKey();
+            $agency->save();
+            $agency->recordSubscription($data['periode'], $price, $plan->devise);
+
+            return ['expiration' => $agency->ExpirationDate->toDateString()];
+        });
     }
 }

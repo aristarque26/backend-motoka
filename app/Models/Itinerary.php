@@ -41,6 +41,16 @@ class Itinerary extends Model
         'prix_base_passager' => 'decimal:2',
     ];
 
+    public function scopeForBranch($query, ?int $branch)
+    {
+        if (!$branch) {
+            return $query;
+        }
+        return $query->where(fn ($q) => $q->where('Idsuccursale', $branch)
+            ->orWhere(fn ($q) => $q->whereNull('Idsuccursale')
+                ->where(fn ($q) => $q->whereNull('Idsuccursale_depart')->orWhere('Idsuccursale_depart', $branch))));
+    }
+
     public function agence()
     {
         return $this->belongsTo(Agence::class, 'Idagence', 'Idagence');

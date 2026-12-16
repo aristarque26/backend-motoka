@@ -14,7 +14,10 @@ class Maintenance extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
+    public $timestamps = false;
+    protected $hidden = ['reference'];
     protected $fillable = [
+        'reference', 'prochain_km',
         'Date_maintenance',
         'Kilometrage',
         'Type_Enum',
@@ -38,10 +41,5 @@ class Maintenance extends Model
     public function depense()
     {
         return $this->hasOne(Depense::class, 'IdMaintenance', 'IdMaintenance');
-    }
-
-    public function alerteMaintenance()
-    {
-        return $this->hasOne(AlerteMaintenance::class, 'IdMaintenance', 'IdMaintenance');
     }
 }

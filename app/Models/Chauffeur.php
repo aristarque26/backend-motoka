@@ -42,6 +42,15 @@ class Chauffeur extends Model
         'NoteMoyenne' => 'decimal:2',
     ];
 
+    public function scopeAvailable($query)
+    {
+        return $query->where('statut_Enum', 'dispo')
+            ->whereDate('DateValidite', '>=', today())
+            ->whereHas('utilisateur', fn ($user) => $user->where('role_enum', 'chauffeur')
+                ->where('est_actif', true)->whereColumn('users.Idagence', 'chauffeurs.Idagence'))
+            ->whereDoesntHave('courses', fn ($course) => $course->where('statut_enum', 'en_cours'));
+    }
+
     // Relations
     public function utilisateur()
     {

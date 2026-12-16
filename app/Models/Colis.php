@@ -1,4 +1,4 @@
-
+<?php
 
 namespace App\Models;
 
@@ -14,7 +14,10 @@ class Colis extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
+    protected $hidden = ['Otp_valide', 'Otp_genere', 'essais_otp', 'reference'];
+
     protected $fillable = [
+        'telephone_destinataire', 'tarif_kg', 'reference',
         'nomExpediteur',
         'TelephoneExpedit',
         'nomDestinateur',
@@ -29,6 +32,7 @@ class Colis extends Model
         'prix',
         'devise',
         'methode_calcul_prix',
+        'Idsuccursale',
         'Idpassager',
         'Idclient',
         'Idagence'
@@ -36,6 +40,7 @@ class Colis extends Model
 
     protected $casts = [
         'Otp_genere' => 'datetime',
+        'tarif_kg' => 'decimal:2',
         'Poids' => 'decimal:2',
         'prix' => 'decimal:2',
     ];
@@ -53,7 +58,7 @@ class Colis extends Model
 
     public function courses()
     {
-        return $this->belongsToMany(Course::class, 'course_colis', 'Idcolis', 'Idcource')
+        return $this->belongsToMany(Course::class, 'courses_colis', 'Idcolis', 'Idcource')
                     ->withPivot('date_transport')
                     ->withTimestamps();
     }

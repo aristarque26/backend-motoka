@@ -1,0 +1,163 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Agence;
+use App\Models\Succursale;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class BranchTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private int $agency;
+    private int $other;
+    private array $fields = ['nom' => 'Centre', 'ville' => 'Lubumbashi', 'adresse' => 'Rue du centre', 'telephone' => '123456789'];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        foreach (['agency', 'other'] as $name) {
+            $this->$name = Agence::create(['nom' => $name, 'slug' => $name, 'email' => "$name@example.org",
+                'telephone' => '123456789', 'plan_enum' => 'business'])->getKey();
+        }
+        $this->actingAs(User::factory()->create(['role_enum' => 'adminAgence', 'Idagence' => $this->agency, 'est_actif' => true]), 'sanctum');
+    }
+
+    public function test_report_includes_all_pages_and_agencies(): void
+    {
+        foreach (range(1, 21) as $index) {
+            \App\Models\TransactionFinance::create(['Idagence' => $index === 21 ? $this->other : $this->agency,
+                'montant' => 0.11, 'devise' => 'CDF', 'mode_paiement_Enum' => 'especes',
+                'Type_Transaction_Enum' => 'autre', 'Date_Paiement' => '2026-01-01 22:15:00']);
+        }
+        $this->getJson('/api/finances/rapport')->assertJsonPath('data.CDF.recettes', 2.2)
+            ->assertJsonCount(1, 'data.CDF.agences');
+        $this->actingAs(User::factory()->create(['role_enum' => 'superAdmin', 'est_actif' => true]), 'sanctum');
+        $this->getJson('/api/finances/rapport?date=2026-01-02')->assertJsonPath('data.CDF.recettes', 2.31)
+            ->assertJsonPath('data.CDF.categories.recettes.autre', 2.31)->assertJsonCount(2, 'data.CDF.agences');
+        $this->getJson('/api/transactions-finances?page=2')->assertJsonCount(1, 'data.data');
+        $this->getJson('/api/finances/rapport?Idagence='.$this->other)->assertJsonPath('data.CDF.solde', 0.11);
+    }
+
+    public function test_finance_ledger(): void
+    {
+        $income = '/api/transactions-finances';
+        $expenses = '/api/depenses';
+        $report = '/api/finances/rapport';
+        $branch = Succursale::create($this->fields + ['Idagence' => $this->agency])->getKey();
+        $other = Succursale::create(['Idagence' => $this->other, 'nom' => 'Nord'] + $this->fields)->getKey();
+        $base = ['devise' => 'CDF', 'mode_paiement_Enum' => 'especes', 'Idsuccursale' => $branch];
+        $entry = $base + ['montant' => 200.35, 'Type_Transaction_Enum' => 'autre', 'Date_Paiement' => '2026-01-10',
+            'reference_saisie' => 'income1', 'description' => 'Guichet'];
+        $expense = $base + ['Montant' => 20.10, 'Libelle' => 'Frais', 'Date_Depense' => '2026-01-10',
+            'reference_saisie' => 'expense1', 'typeDepense_ENUM' => 'taxe'];
+        $this->postJson($income, ['Idsuccursale' => $other] + $entry)->assertUnprocessable();
+        $this->postJson($income, ['Idagence' => $this->other] + $entry)->assertForbidden();
+        $this->postJson($expenses, ['Montant' => -1] + $expense)->assertUnprocessable();
+        $id = $this->postJson($income, $entry)->assertCreated()->json('data.IdTransactionFinance');
+        $this->postJson($income, $entry)->assertOk();
+        $this->postJson($income, ['montant' => 999] + $entry)->assertConflict();
+        $eid = $this->postJson($expenses, $expense)->assertCreated()->json('data.IdDepense');
+        $this->getJson("$expenses/$eid")->assertJsonPath('data.Libelle', 'Frais');
+        $this->getJson("$income?page=1")->assertJsonPath('data.total', 1);
+        $this->postJson($income, ['reference_saisie' => 'income2', 'devise' => 'USD', 'Idsuccursale' => null] + $entry)->assertCreated();
+        $this->getJson("$report?du=2026-01-10&au=2026-01-10")->assertJsonPath('data.CDF.solde', 180.25)
+            ->assertJsonPath('data.USD.solde', 200.35)->assertJsonPath('data.CDF.categories.depenses.taxe', 20.1);
+        $this->getJson("$report?du=2026-01-11")->assertJsonMissingPath('data.CDF');
+        $this->getJson("$report?au=2026-01-01&du=2026-01-10")->assertUnprocessable();
+        $this->postJson("$expenses/$eid/annuler", ['motif_annulation' => 'Erreur'])->assertOk();
+        $this->getJson($report)->assertJsonPath('data.CDF.solde', 200.35);
+        $this->actingAs(User::factory()->create(['role_enum' => 'adminSuccursale', 'Idagence' => $this->agency,
+            'Idsuccursale' => $branch, 'est_actif' => true]), 'sanctum');
+        $this->getJson($report)->assertJsonMissingPath('data.USD')->assertJsonPath('data.CDF.solde', 200.35);
+        $this->getJson("$report?Idsuccursale=$other")->assertJsonMissingPath('data.CDF');
+        $this->postJson($expenses, $expense)->assertForbidden();
+        $this->actingAs(User::factory()->create(['role_enum' => 'adminAgence', 'Idagence' => $this->other, 'est_actif' => true]), 'sanctum');
+        $this->getJson("$income/$id")->assertNotFound();
+        $this->postJson("$income/$id/annuler", ['motif_annulation' => 'Erreur'])->assertNotFound();
+    }
+
+    public function test_itineraries_scope_and_validation(): void
+    {
+        $from = Succursale::create($this->fields + ['Idagence' => $this->agency])->getKey();
+        $to = Succursale::create(['Idagence' => $this->agency, 'nom' => 'Sud'] + $this->fields)->getKey();
+        $external = Succursale::create(['Idagence' => $this->other, 'nom' => 'Nord'] + $this->fields)->getKey();
+        $fields = ['nom' => 'Express', 'adresse_depart' => 'Gare', 'adresse_arrivee' => 'Marché',
+            'Idsuccursale_depart' => $from, 'Idsuccursale_arrivee' => $to, 'latitude_depart' => -11.6502,
+            'longitude_depart' => 27.47, 'distance_km_estimee' => 10.5, 'prix_estime' => 5000, 'prix_base_passager' => 500];
+        $base = '/api/itineraries';
+        $this->postJson($base, ['Idsuccursale_arrivee' => $external] + $fields)->assertUnprocessable();
+        $this->postJson($base, ['Idagence' => $this->other] + $fields)->assertUnprocessable();
+        $this->postJson($base, ['latitude_depart' => -100] + $fields)->assertUnprocessable();
+        $id = $this->postJson($base, $fields)->assertCreated()->assertJsonPath('data.branch_arrivee.nom', 'Sud')
+            ->assertJsonPath('data.prix_base_passager', '500.00')->json('data.Iditinerary');
+        $uri = "$base/$id";
+        $this->getJson("$base?page=1&q=Gare")->assertJsonPath('data.total', 1);
+        $this->getJson("$base?page=1&Idsuccursale=$to")->assertJsonPath('data.total', 0);
+        $this->putJson($uri, ['latitude_arrivee' => 2])->assertUnprocessable();
+        $this->putJson($uri, ['prix_estime' => -1])->assertUnprocessable();
+        $this->putJson($uri, ['Idagence' => $this->other])->assertUnprocessable();
+        $this->putJson($uri, ['prix_base_passager' => 600])->assertJsonPath('data.prix_base_passager', '600.00');
+        $this->actingAs(User::factory()->create(['role_enum' => 'dispatcher', 'Idagence' => $this->agency,
+            'Idsuccursale' => $to, 'est_actif' => true]), 'sanctum');
+        $this->getJson($uri)->assertNotFound();
+        $this->getJson($base)->assertJsonCount(0, 'data');
+        $this->postJson($base, $fields)->assertForbidden();
+        $this->deleteJson($uri)->assertForbidden();
+        $this->actingAs(User::factory()->create(['role_enum' => 'adminAgence', 'Idagence' => $this->other,
+            'est_actif' => true]), 'sanctum');
+        $this->putJson($uri, ['nom' => 'Test'])->assertNotFound();
+        $this->actingAs(User::factory()->create(['role_enum' => 'superAdmin', 'est_actif' => true]), 'sanctum');
+        $this->getJson($uri)->assertOk();
+        $this->deleteJson($uri)->assertOk();
+        $this->getJson($uri)->assertNotFound();
+    }
+
+    public function test_branch_lifecycle_and_search(): void
+    {
+        $this->postJson('/api/succursales', ['nom' => 'test'])->assertJsonValidationErrors('ville');
+        $id = $this->postJson('/api/succursales', $this->fields)->assertCreated()->assertJsonPath('Idagence', $this->agency)->json('Idsuccursale');
+        $this->getJson('/api/succursales?q=Lubumbashi')->assertOk()->assertJsonPath('total', 1);
+        $this->putJson("/api/succursales/$id", ['ville' => 'Kolwezi'])->assertOk();
+        $this->getJson("/api/succursales/$id")->assertOk()->assertJsonPath('ville', 'Kolwezi')->assertJsonPath('courses_count', 0);
+        $this->deleteJson("/api/succursales/$id")->assertNoContent();
+        $this->getJson("/api/succursales/$id")->assertNotFound();
+    }
+
+    public function test_manager_and_branch_scope(): void
+    {
+        $manager = User::factory()->create(['role_enum' => 'adminSuccursale', 'Idagence' => $this->agency, 'est_actif' => true]);
+        $this->getJson('/api/succursales/responsables?Idagence='.$this->agency)->assertOk()->assertJsonPath('0.id', $manager->id);
+        $id = $this->postJson('/api/succursales', $this->fields + ['Idmanager' => $manager->id])->assertCreated()->json('Idsuccursale');
+        $this->assertSame($id, $manager->refresh()->Idsuccursale);
+        $other = Succursale::create($this->fields + ['Idagence' => $this->agency])->getKey();
+        $this->putJson("/api/succursales/$other", ['Idmanager' => $manager->id])->assertUnprocessable();
+        $this->deleteJson("/api/succursales/$id")->assertConflict();
+        $this->putJson("/api/succursales/$id", ['Idmanager' => null])->assertOk()->assertJsonPath('Idmanager', null);
+        $this->assertSame($id, $manager->refresh()->Idsuccursale);
+        $this->putJson("/api/succursales/$id", ['Idmanager' => $manager->id])->assertOk();
+        $this->actingAs($manager, 'sanctum');
+        $this->getJson('/api/succursales')->assertJsonPath('total', 1);
+        $this->getJson("/api/succursales/$id")->assertOk()->assertJsonPath('manager.id', $manager->id);
+        $this->getJson("/api/succursales/$other")->assertNotFound();
+        $this->putJson("/api/succursales/$id", ['nom' => 'x'])->assertForbidden();
+        $this->deleteJson("/api/succursales/$id")->assertForbidden();
+    }
+
+    public function test_cross_agency_and_ineligible_accounts(): void
+    {
+        $id = Succursale::create($this->fields + ['Idagence' => $this->other])->getKey();
+        $this->getJson('/api/succursales')->assertJsonPath('total', 0);
+        $this->getJson("/api/succursales/$id")->assertNotFound();
+        $this->postJson('/api/succursales', $this->fields + ['Idagence' => $this->other])->assertForbidden();
+        $this->getJson('/api/succursales/responsables?Idagence='.$this->other)->assertForbidden();
+        foreach ([[$this->other, 'adminSuccursale', true], [$this->agency, 'chauffeur', true], [$this->agency, 'adminSuccursale', false]] as [$agency, $role, $active]) {
+            $user = User::factory()->create(['role_enum' => $role, 'Idagence' => $agency, 'est_actif' => $active]);
+            $this->postJson('/api/succursales', $this->fields + ['Idmanager' => $user->id])->assertUnprocessable();
+        }
+        $this->assertDatabaseCount('succursales', 1);
+    }
+}

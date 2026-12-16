@@ -9,7 +9,7 @@ class CourseColis extends Model
 {
     use HasFactory;
 
-    protected $table = 'course_colis';
+    protected $table = 'courses_colis';
     public $incrementing = true;
     protected $keyType = 'int';
 

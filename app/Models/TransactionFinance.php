@@ -14,7 +14,10 @@ class TransactionFinance extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
+    protected $hidden = ['reference_saisie'];
+
     protected $fillable = [
+        'reference_saisie', 'saisi_par',
         'montant',
         'devise',
         'mode_paiement_Enum',
@@ -29,6 +32,7 @@ class TransactionFinance extends Model
     ];
 
     protected $casts = [
+        'annule_le' => 'datetime',
         'Date_Paiement' => 'datetime',
         'montant' => 'decimal:2',
     ];

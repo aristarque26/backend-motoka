@@ -4,148 +4,131 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\Itinerary;
+use App\Models\Succursale;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class ItineraryController extends Controller
 {
-    public function __construct()
+    private const RELATIONS = [
+        'agence:Idagence,nom', 'branchDepart:Idsuccursale,nom,ville', 'branchArrivee:Idsuccursale,nom,ville',
+    ];
+
+    private function visible(Request $request, bool $write = false)
     {
-        $this->middleware('auth:sanctum');
+        $user = $request->user();
+        $roles = ['superAdmin', 'adminAgence'];
+        if (!$write) {
+            $roles = [...$roles, 'dispatcher', 'adminSuccursale'];
+        }
+        abort_unless(in_array($user->role_enum, $roles, true), 403);
+        $query = Itinerary::query();
+        if ($user->role_enum !== 'superAdmin') {
+            abort_unless($user->Idagence, 403);
+            abort_if($user->role_enum === 'adminSuccursale' && !$user->Idsuccursale, 403);
+            $query->where('Idagence', $user->Idagence)->forBranch($user->Idsuccursale);
+        }
+        return $query;
     }
 
     public function index(Request $request)
     {
-        try {
-            $user = $request->user();
-            $query = Itinerary::query();
-
-            if ($user->role_enum !== 'superAdmin') {
-                $query->where('Idagence', $user->Idagence);
-            }
-
-            $itineraries = $query->latest()->get();
-
-            return response()->json([
-                'success' => true,
-                'data' => $itineraries
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
+        $query = $this->visible($request)->with(self::RELATIONS)->withCount('courses');
+        $request->validate(['q' => 'nullable|string|max:100', 'page' => 'sometimes|integer|min:1',
+            'Idagence' => 'sometimes|integer', 'Idsuccursale' => 'sometimes|integer']);
+        if ($request->filled('Idagence')) {
+            $query->where('Idagence', $request->integer('Idagence'));
         }
+        if ($request->filled('Idsuccursale')) {
+            $query->forBranch($request->integer('Idsuccursale'));
+        }
+        if ($request->filled('q')) {
+            $like = '%'.$request->string('q').'%';
+            $query->where(fn ($q) => $q->where('nom', 'like', $like)->orWhere('adresse_depart', 'like', $like)
+                ->orWhere('adresse_arrivee', 'like', $like));
+        }
+        $query->latest('Iditinerary');
+        return ['success' => true, 'data' => $request->has('page') ? $query->paginate(20) : $query->get()];
+    }
+
+    private function fields(Request $request, ?Itinerary $line = null): array
+    {
+        $user = $request->user();
+        $required = $line ? 'sometimes|required' : 'required';
+        $amount = 'nullable|numeric|decimal:0,2|min:0|max:9999999999999.99';
+        $data = $request->validate([
+            'nom' => "$required|string|max:255",
+            'adresse_depart' => "$required|string|max:50",
+            'adresse_arrivee' => "$required|string|max:50",
+            'latitude_depart' => 'nullable|numeric|between:-90,90',
+            'latitude_arrivee' => 'nullable|numeric|between:-90,90',
+            'longitude_depart' => 'nullable|numeric|between:-180,180',
+            'longitude_arrivee' => 'nullable|numeric|between:-180,180',
+            'distance_km_estimee' => 'nullable|numeric|decimal:0,2|min:0.01|max:9999999999999.99',
+            'prix_estime' => $amount, 'prix_base_passager' => $amount,
+            'Idagence' => (!$line && $user->role_enum === 'superAdmin' ? 'required' : 'sometimes').'|integer|exists:agences,Idagence',
+            'Idsuccursale' => 'nullable|integer', 'Idsuccursale_depart' => 'nullable|integer',
+            'Idsuccursale_arrivee' => 'nullable|integer',
+        ]);
+        $agency = $line?->Idagence ?? ($user->role_enum === 'superAdmin' ? $data['Idagence'] : $user->Idagence);
+        abort_if(isset($data['Idagence']) && $data['Idagence'] != $agency, 422, 'Agence incompatible.');
+        $data['Idagence'] = $agency;
+        $merged = $data + ($line?->getAttributes() ?? []);
+        foreach (['depart', 'arrivee'] as $end) {
+            if (isset($merged["latitude_$end"]) !== isset($merged["longitude_$end"])) {
+                throw ValidationException::withMessages(["latitude_$end" => 'Renseignez la latitude et la longitude ensemble.']);
+            }
+        }
+        foreach (['Idsuccursale', 'Idsuccursale_depart', 'Idsuccursale_arrivee'] as $key) {
+            if (isset($data[$key]) && !Succursale::whereKey($data[$key])->where('Idagence', $agency)->exists()) {
+                throw ValidationException::withMessages([$key => 'Succursale hors agence.']);
+            }
+        }
+        if ($user->role_enum !== 'superAdmin' && $user->Idsuccursale) {
+            $data['Idsuccursale'] = $user->Idsuccursale;
+        }
+        if ($line && $line->courses()->exists()) {
+            foreach (['Idsuccursale', 'Idsuccursale_depart', 'Idsuccursale_arrivee'] as $key) {
+                abort_if(array_key_exists($key, $data) && $data[$key] != $line->$key, 409,
+                    'Cette ligne est utilisée. Créez une autre ligne pour changer de succursale.');
+            }
+        }
+        return $data;
+    }
+
+    private function result(Itinerary $line): array
+    {
+        return ['success' => true, 'data' => $line->load(self::RELATIONS)->loadCount('courses')];
     }
 
     public function store(Request $request)
     {
-        try {
-            $user = $request->user();
-
-            $validator = Validator::make($request->all(), [
-                'nom' => 'required|string|max:255',
-                'adresse_depart' => 'required|string',
-                'latitude_depart' => 'nullable|numeric',
-                'longitude_depart' => 'nullable|numeric',
-                'adresse_arrivee' => 'required|string',
-                'latitude_arrivee' => 'nullable|numeric',
-                'longitude_arrivee' => 'nullable|numeric',
-                'distance_km_estimee' => 'nullable|numeric',
-                'prix_estime' => 'nullable|numeric',
-                'Idsuccursale' => 'nullable|exists:succursales,Idsuccursale',
-                'Idagence' => $user->role_enum === 'superAdmin' ? 'required|exists:agences,Idagence' : 'nullable'
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            $data = $request->all();
-            if ($user->role_enum !== 'superAdmin') {
-                $data['Idagence'] = $user->Idagence;
-            }
-
-            $itinerary = Itinerary::create($data);
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Itinéraire créé avec succès',
-                'data' => $itinerary
-            ], 201);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        $this->visible($request, true);
+        return response()->json($this->result(Itinerary::create($this->fields($request))), 201);
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $itinerary = Itinerary::findOrFail($id);
-
-            if ($user->role_enum !== 'superAdmin' && $itinerary->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            return response()->json([
-                'success' => true,
-                'data' => $itinerary
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => 'Itinéraire non trouvé'], 404);
-        }
+        return $this->result($this->visible($request)->findOrFail($id));
     }
 
     public function update(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $itinerary = Itinerary::findOrFail($id);
-
-            if ($user->role_enum !== 'superAdmin' && $itinerary->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            $validator = Validator::make($request->all(), [
-                'nom' => 'sometimes|string|max:255',
-                'adresse_depart' => 'sometimes|string',
-                'adresse_arrivee' => 'sometimes|string',
-                'prix_estime' => 'sometimes|numeric',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            $itinerary->update($request->all());
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Itinéraire mis à jour',
-                'data' => $itinerary
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        return DB::transaction(function () use ($request, $id) {
+            $line = $this->visible($request, true)->lockForUpdate()->findOrFail($id);
+            $line->update($this->fields($request, $line));
+            return $this->result($line);
+        });
     }
 
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $itinerary = Itinerary::findOrFail($id);
-
-            if ($user->role_enum !== 'superAdmin' && $itinerary->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            $itinerary->delete();
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Itinéraire supprimé'
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        return DB::transaction(function () use ($request, $id) {
+            $line = $this->visible($request, true)->lockForUpdate()->findOrFail($id);
+            abort_if($line->courses()->exists(), 409, 'Cette ligne est utilisée par des courses.');
+            $line->delete();
+            return ['success' => true, 'message' => 'Itinéraire supprimé'];
+        });
     }
 }

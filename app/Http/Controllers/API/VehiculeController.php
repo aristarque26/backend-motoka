@@ -8,7 +8,7 @@ use App\Http\Resources\VehiculeResource;
 use App\Http\Requests\StoreVehiculeRequest;
 use App\Http\Requests\UpdateVehiculeRequest;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\DB;
 
 class VehiculeController extends Controller
 {
@@ -17,325 +17,252 @@ class VehiculeController extends Controller
         $this->middleware('auth:sanctum');
     }
 
-    /**
-     * Vérifier si l'utilisateur est admin_agence ou super_admin
-     */
-    private function isAdminOrSuperAdmin($user)
+    private function fleet(Request $request, bool $options = false)
     {
-        return in_array($user->role_enum, ['adminAgence', 'superAdmin']);
+        $actor = $request->user();
+        $roles = ['superAdmin', 'adminAgence', 'dispatcher'];
+        if ($options) {
+            $roles[] = 'adminSuccursale';
+        }
+        abort_unless(in_array($actor->role_enum, $roles), 403);
+        $query = Vehicule::query();
+        if ($actor->role_enum !== 'superAdmin') {
+            abort_unless($actor->Idagence, 403);
+            abort_if($actor->role_enum === 'adminSuccursale' && !$actor->Idsuccursale, 403);
+            $query->where('Idagence', $actor->Idagence);
+            if ($actor->Idsuccursale && !$options) {
+                $query->where('Idsuccursale', $actor->Idsuccursale);
+            }
+        }
+        return $query->when($request->filled('Idagence'), fn ($q) => $q->where('Idagence', $request->integer('Idagence')));
     }
 
-    /**
-     * Vérifier si l'utilisateur a le droit de gérer les véhicules
-     */
-    private function canManageVehicules($user)
+    private function checkAccess(Request $request, Vehicule $vehicule, bool $write = false): void
     {
-        return in_array($user->role_enum, ['adminAgence', 'superAdmin', 'dispatcher']);
+        abort_if($write && !in_array($request->user()->role_enum, ['adminAgence', 'superAdmin']), 403);
+        abort_unless($this->fleet($request)->whereKey($vehicule->getKey())->exists(), 403);
     }
 
-    /**
-     * Lister les véhicules
-     */
     public function index(Request $request)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
+        $request->validate(['statut_enum' => 'in:disponible,en_mission,maintenance,hors_service', 'q' => 'string|max:100']);
+        $query = $this->fleet($request)->with('agence', 'succursale');
+        if ($request->filled('q')) {
+            $like = '%'.$request->string('q').'%';
+            $query->where(fn ($q) => $q->where('immatriculation', 'like', $like)
+                ->orWhere('marque', 'like', $like)->orWhere('modele', 'like', $like));
         }
-
-        $query = Vehicule::with('agence', 'succursale');
-
-        // Filtre agence
-
-        if ($user->role_enum !== 'superAdmin') {
-            $query->where('Idagence', $user->Idagence);
-        }
-
-        // Filtre statut 
         if ($request->filled('statut_enum')) {
-            $request->validate([
-                'statut_enum' => 'in:disponible,en_mission,maintenance,hors_service',
-            ]);
-
             $query->where('statut_enum', $request->statut_enum);
         }
-
-        return VehiculeResource::collection($query->paginate(20));
+        return VehiculeResource::collection($query->latest('Idvehicule')->paginate(20));
     }
 
-    /**
-     * Créer un véhicule
-     */
+    private function fields(Request $request, ?Vehicule $vehicle = null): array
+    {
+        $data = $request->validated();
+        $agency = $vehicle?->Idagence ?? $data['Idagence'];
+        $user = $request->user();
+        if ($user->role_enum !== 'superAdmin' && $user->Idsuccursale) {
+            $data['Idsuccursale'] = $user->Idsuccursale;
+        }
+        if (isset($data['Idsuccursale'])) {
+            abort_unless(\App\Models\Succursale::whereKey($data['Idsuccursale'])->where('Idagence', $agency)->exists(),
+                422, 'Succursale hors agence.');
+        }
+        if (($data['proprietaire_type'] ?? $vehicle?->proprietaire_type) === 'chauffeur') {
+            $owner = array_key_exists('Idchauffeur', $data) ? $data['Idchauffeur'] : $vehicle?->Idchauffeur;
+            abort_unless($owner && \App\Models\Chauffeur::whereKey($owner)->where('Idagence', $agency)->exists(),
+                422, 'Sélectionnez un propriétaire de cette agence.');
+        } else {
+            $data['Idchauffeur'] = null;
+        }
+        if ($vehicle) {
+            abort_if(($data['kilometrage'] ?? $vehicle->kilometrage) < $vehicle->kilometrage, 422, 'Kilométrage inférieur au relevé actuel.');
+            abort_if(($data['statut_enum'] ?? '') === 'en_mission' && $vehicle->statut_enum !== 'en_mission',
+                409, 'Une course doit démarrer pour passer en mission.');
+            if ($vehicle->statut_enum === 'en_mission' || $vehicle->courses()->where('statut_enum', 'en_cours')->exists()) {
+                abort_if(($data['statut_enum'] ?? $vehicle->statut_enum) !== $vehicle->statut_enum ||
+                    (array_key_exists('Idsuccursale', $data) && $data['Idsuccursale'] != $vehicle->Idsuccursale),
+                    409, 'Terminez la mission avant cette modification.');
+            }
+            if (($data['statut_enum'] ?? '') === 'disponible' && $vehicle->statut_enum !== 'disponible') {
+                foreach (['Date_Expir_Assurance', 'visiteTech'] as $field) {
+                    abort_if(\Illuminate\Support\Carbon::parse($data[$field] ?? $vehicle->$field)->lt(today()), 422, 'Documents expirés.');
+                }
+            }
+        }
+        return $data;
+    }
+
     public function store(StoreVehiculeRequest $request)
     {
-        $user = $request->user();
-        $agenceId = $request->Idagence ?: $user->Idagence;
-
-        // --- VÉRIFICATION DES LIMITES DU PLAN (DYNAMIQUE) ---
-        $agence = \App\Models\Agence::findOrFail($agenceId);
-        $currentCount = Vehicule::where('Idagence', $agenceId)->count();
-        $plan = $agence->plan_enum ?: 'starter';
-        $abonnement = \App\Models\Abonnement::where('slug', $plan)->first();
-        $max = $abonnement ? $abonnement->max_vehicules : 5;
-
-        if ($currentCount >= $max) {
-            return response()->json([
-                'message' => "Limite de véhicules atteinte pour votre plan ({$plan}). Maximum autorisé : {$max}."
-            ], 403);
-        }
-        // ----------------------------------------------------
-
-        $vehicule = Vehicule::create($request->validated());
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Véhicule créé avec succès'])
-            ->response()
-            ->setStatusCode(201);
+        return (new VehiculeResource(Vehicule::create($this->fields($request))))->response()->setStatusCode(201);
     }
 
-    /**
-     * Afficher un véhicule spécifique
-     */
     public function show(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($user->role_enum !== 'superAdmin' && $vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        return new VehiculeResource($vehicule->load('agence', 'succursale'));
+        $this->checkAccess($request, $vehicule);
+        return new VehiculeResource($vehicule->load('agence', 'succursale', 'proprietaire:Idchauffeur,nomChauffeur'));
     }
 
-    /**
-     * Modifier un véhicule
-     */
     public function update(UpdateVehiculeRequest $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if ($user->role_enum !== 'superAdmin' && $vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $vehicule->update($request->validated());
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Véhicule mis à jour avec succès']);
+        return DB::transaction(function () use ($request, $vehicule) {
+            $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
+            $this->checkAccess($request, $vehicle, true);
+            $vehicle->update($this->fields($request, $vehicle));
+            return new VehiculeResource($vehicle);
+        });
     }
 
-    /**
-     * Supprimer un véhicule
-     */
     public function destroy(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if (!$this->isAdminOrSuperAdmin($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($user->role_enum !== 'superAdmin' && $vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $vehicule->delete();
-
-        return response()->json(['message' => 'Véhicule supprimé avec succès']);
+        return DB::transaction(function () use ($request, $vehicule) {
+            $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
+            $this->checkAccess($request, $vehicle, true);
+            abort_if($vehicle->statut_enum === 'en_mission' || $vehicle->courses()->exists() ||
+                $vehicle->maintenances()->exists() || $vehicle->alertesMaintenance()->exists() || $vehicle->trackingGPS()->exists(),
+                409, 'Ce véhicule a un historique. Placez-le hors service.');
+            $vehicle->delete();
+            return ['message' => 'Véhicule supprimé'];
+        });
     }
 
-    // =============================================
-    // GESTION DES ÉTATS
-    // =============================================
+    public function recordMaintenance(Request $request, Vehicule $vehicule)
+    {
+        $this->checkAccess($request, $vehicule, true);
+        $data = $request->validate([
+            'reference' => 'required|string|max:64',
+            'Date_maintenance' => 'required|date_format:Y-m-d|before_or_equal:today',
+            'Type_Enum' => 'required|in:vidange,pneus,freins,moteur,electrique,autres',
+            'Kilometrage' => 'required|integer|min:0|max:2147483647',
+            'prochain_km' => 'nullable|integer|gt:Kilometrage|max:2147483647',
+            'CoutMaintenance' => 'required|numeric|decimal:0,2|min:0|max:9999999999999.99',
+            'Description' => 'nullable|string|max:50',
+        ]);
+
+        return DB::transaction(function () use ($request, $vehicule, $data) {
+            $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
+            $this->checkAccess($request, $vehicle, true);
+            $existing = $vehicle->maintenances()->where('reference', $data['reference'])->first();
+            if ($existing) {
+                abort_if((clone $existing)->fill($data)->isDirty(), 409, 'Référence déjà utilisée pour un autre entretien.');
+                return response()->json(['data' => $existing->load('depense')]);
+            }
+            abort_if($vehicle->statut_enum === 'en_mission' || $vehicle->courses()->where('statut_enum', 'en_cours')->exists(),
+                409, 'Terminez la mission avant de saisir un entretien.');
+            abort_if($data['Kilometrage'] < $vehicle->kilometrage, 422, 'Le relevé est inférieur au compteur actuel.');
+            abort_if($vehicle->maintenances()->whereDate('Date_maintenance', '>', $data['Date_maintenance'])->exists(),
+                422, 'Un entretien plus récent est déjà enregistré.');
+
+            $entry = $vehicle->maintenances()->create($data);
+            $vehicle->update(['kilometrage' => $data['Kilometrage']]);
+            if ($data['CoutMaintenance'] > 0) {
+                $entry->depense()->create([
+                    'Libelle' => mb_substr($data['Type_Enum'].' · '.$vehicle->immatriculation, 0, 50),
+                    'Montant' => $entry->CoutMaintenance, 'typeDepense_ENUM' => 'maintenance',
+                    'Date_Depense' => $entry->Date_maintenance, 'Idagence' => $vehicle->Idagence,
+                    'Idsuccursale' => $vehicle->Idsuccursale,
+                ]);
+            }
+            return response()->json(['data' => $entry->load('depense')], 201);
+        });
+    }
+
+    public function maintenances(Request $request, Vehicule $vehicule)
+    {
+        $this->checkAccess($request, $vehicule);
+        return ['data' => $vehicule->maintenances()->with('depense')->latest('Date_maintenance')->latest('IdMaintenance')->get()];
+    }
+
+    public function alertes(Request $request, Vehicule $vehicule)
+    {
+        $this->checkAccess($request, $vehicule);
+        $alerts = $vehicule->alertesMaintenance()->latest('IdAlertemaintenance')->get()->toArray();
+        // Calcul à la lecture pour que tout nouveau relevé ou entretien actualise les rappels.
+        $latest = $vehicule->maintenances()->latest('Date_maintenance')->latest('IdMaintenance')->get()->unique('Type_Enum');
+        foreach ($latest as $entry) {
+            if (!$entry->prochain_km) {
+                continue;
+            }
+            $remaining = $entry->prochain_km - $vehicule->kilometrage;
+            if ($remaining <= 500) {
+                $alerts[] = [
+                    'IdAlertemaintenance' => -$entry->IdMaintenance, 'Idvehicule' => $vehicule->getKey(),
+                    'type_alerte' => $entry->Type_Enum, 'seuil_valeur' => $entry->prochain_km,
+                    'message' => $remaining > 0 ? "Entretien dans $remaining km" : 'Entretien à effectuer',
+                    'date_alerte' => null,
+                ];
+            }
+        }
+        return ['data' => $alerts];
+    }
 
     public function getDisponibles(Request $request)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $vehicules = Vehicule::where('Idagence', $user->Idagence)
-            ->where('statut_enum', 'disponible')
-            ->where('Date_Expir_Assurance', '>', now())
-            ->where('visiteTech', '>', now())
-            ->get();
-
-        return VehiculeResource::collection($vehicules);
+        $branch = $request->user()->role_enum === 'superAdmin' ? null : $request->user()->Idsuccursale;
+        return VehiculeResource::collection($this->fleet($request, true)
+            ->available($branch ?: $request->integer('Idsuccursale'))->get());
     }
 
     public function getEnMission(Request $request)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $vehicules = Vehicule::where('Idagence', $user->Idagence)
-            ->where('statut_enum', 'en_mission')
-            ->get();
-
-        return VehiculeResource::collection($vehicules);
+        return VehiculeResource::collection($this->fleet($request)->where('statut_enum', 'en_mission')->get());
     }
 
     public function getEnMaintenance(Request $request)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $vehicules = Vehicule::where('Idagence', $user->Idagence)
-            ->where('statut_enum', 'maintenance')
-            ->get();
-
-        return VehiculeResource::collection($vehicules);
+        return VehiculeResource::collection($this->fleet($request)->where('statut_enum', 'maintenance')->get());
     }
 
-    /**
-     * Assigner un véhicule à une course
-     */
     public function assignerCourse(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
+        $this->checkAccess($request, $vehicule);
+        $input = $request->validate(['Idcourse' => 'required|integer', 'Idchauffeur' => 'required|integer']);
+        $request->replace(['Idvehicule' => $vehicule->getKey(), 'Idchauffeur' => $input['Idchauffeur']]);
+        $response = app(CourseControlleur::class)->update($request, $input['Idcourse']);
+        return $response->isSuccessful() ? new VehiculeResource($vehicule->refresh()) : $response;
+    }
 
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->statut_enum !== 'disponible') {
-            return response()->json(['message' => 'Ce véhicule n\'est pas disponible'], 400);
-        }
-
-        if ($vehicule->Date_Expir_Assurance < now()) {
-            return response()->json(['message' => 'Assurance expirée'], 400);
-        }
-
-        if ($vehicule->visiteTech < now()) {
-            return response()->json(['message' => 'Visite technique expirée'], 400);
-        }
-
-        $validator = Validator::make($request->all(), [
-            'Idcourse' => 'required|exists:courses,Idcourse',
-            'Idchauffeur' => 'required|exists:chauffeurs,Idchauffeur'
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        $vehicule->update(['statut_enum' => 'en_mission']);
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Véhicule assigné à la course avec succès']);
+    private function transition(Request $request, Vehicule $vehicule, string $to, ?string $from = null)
+    {
+        return DB::transaction(function () use ($request, $vehicule, $to, $from) {
+            $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
+            $this->checkAccess($request, $vehicle, true);
+            abort_if($from && $vehicle->statut_enum !== $from, 409, 'Statut incompatible.');
+            abort_if($vehicle->courses()->where('statut_enum', 'en_cours')->exists(), 409, 'Mission en cours.');
+            if ($to === 'disponible') {
+                abort_if($vehicle->Date_Expir_Assurance->lt(today()) || $vehicle->visiteTech->lt(today()), 422, 'Documents expirés.');
+            }
+            $vehicle->update(['statut_enum' => $to]);
+            return new VehiculeResource($vehicle);
+        });
     }
 
     public function liberer(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->statut_enum !== 'en_mission') {
-            return response()->json(['message' => 'Ce véhicule n\'est pas en mission'], 400);
-        }
-
-        $vehicule->update(['statut_enum' => 'disponible']);
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Véhicule libéré avec succès']);
+        return $this->transition($request, $vehicule, 'disponible', 'en_mission');
     }
 
     public function mettreMaintenance(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $validator = Validator::make($request->all(), [
-            'motif' => 'required|string|max:255',
-            'date_retour_prevu' => 'required|date|after:today'
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        $vehicule->update(['statut_enum' => 'maintenance']);
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Véhicule mis en maintenance']);
+        $request->validate(['motif' => 'required|string|max:255', 'date_retour_prevu' => 'required|date|after:today']);
+        return $this->transition($request, $vehicule, 'maintenance');
     }
 
     public function remettreEnService(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->statut_enum !== 'maintenance') {
-            return response()->json(['message' => 'Ce véhicule n\'est pas en maintenance'], 400);
-        }
-
-        $vehicule->update(['statut_enum' => 'disponible']);
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Véhicule remis en service avec succès']);
+        return $this->transition($request, $vehicule, 'disponible', 'maintenance');
     }
 
     public function updateKilometrage(Request $request, Vehicule $vehicule)
     {
-        $user = $request->user();
-
-        if (!$this->canManageVehicules($user)) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        if ($vehicule->Idagence !== $user->Idagence) {
-            return response()->json(['message' => 'Accès non autorisé'], 403);
-        }
-
-        $validator = Validator::make($request->all(), [
-            'kilometrage' => 'required|integer|min:' . $vehicule->kilometrage
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        $vehicule->update(['kilometrage' => $request->kilometrage]);
-
-        return (new VehiculeResource($vehicule))
-            ->additional(['message' => 'Kilométrage mis à jour']);
+        return DB::transaction(function () use ($request, $vehicule) {
+            $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
+            $this->checkAccess($request, $vehicle, true);
+            $vehicle->update($request->validate(['kilometrage' => 'required|integer|min:'.$vehicle->kilometrage]));
+            return new VehiculeResource($vehicle);
+        });
     }
 }

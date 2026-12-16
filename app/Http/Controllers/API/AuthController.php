@@ -29,6 +29,9 @@ class AuthController extends Controller
             }
 
             // 🔒 Vérifier que le compte est actif
+            if ($user->agencyIsInactive()) {
+                return response()->json(['message' => 'Agence suspendue ou fermée.'], 403);
+            }
             if (!$user->est_actif) {
                 return response()->json([
                     'message' => 'Votre compte est désactivé. Veuillez contacter l\'administrateur.'

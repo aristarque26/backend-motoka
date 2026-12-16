@@ -3,485 +3,239 @@
 namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
+use App\Models\Abonnement;
+use App\Models\Agence;
+use App\Models\Succursale;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 
 class UserController extends Controller
 {
     public function __construct()
     {
-        $this->middleware('auth:sanctum');
+        $this->middleware('role:superAdmin,adminAgence')->except('changePassword');
     }
 
-    /**
-     * Vérifier si l'utilisateur connecté est super_admin
-     */
-    private function isSuperAdmin($user)
+    private function accounts(Request $request): Builder
     {
-        return $user->role_enum === 'superAdmin';
+        $actor = $request->user();
+        $query = User::query();
+        if ($actor->role_enum !== 'superAdmin') {
+            abort_unless($actor->Idagence, 403);
+            $query->where('Idagence', $actor->Idagence)->where('role_enum', '!=', 'superAdmin');
+        }
+
+        return $query;
     }
 
-    /**
-     * Vérifier si l'utilisateur connecté est admin_agence
-     */
-    private function isAdminAgence($user)
+    private function editable(Request $request, int $id): User
     {
-        return $user->role_enum === 'adminAgence';
+        $target = $this->accounts($request)->lockForUpdate()->findOrFail($id);
+        abort_if($request->user()->is($target), 403, 'Utilisez votre profil pour gérer votre compte.');
+        abort_if($target->role_enum === 'superAdmin' ||
+            ($target->role_enum === 'adminAgence' && $request->user()->role_enum !== 'superAdmin'),
+            403, 'Ce compte est protégé.');
+
+        return $target;
     }
 
-    /**
-     * Lister les utilisateurs (selon le rôle)
-     */
     public function index(Request $request)
     {
-        try {
-            $user = $request->user();
-
-            if ($this->isSuperAdmin($user)) {
-                $users = User::with(['agence', 'succursale'])->paginate(20);
-            } elseif ($this->isAdminAgence($user)) {
-                $users = User::with('succursale')->where('Idagence', $user->Idagence)->paginate(20);
-            } else {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
+        $filters = $request->validate([
+            'q' => 'nullable|string|max:100',
+            'role_enum' => 'nullable|string|max:40',
+            'Idagence' => 'nullable|integer|min:1',
+            'Idsuccursale' => 'nullable|integer|min:1',
+            'est_actif' => 'nullable|boolean',
+        ]);
+        $users = $this->accounts($request)->with(['agence:Idagence,nom', 'succursale:Idsuccursale,nom']);
+        foreach (['role_enum', 'Idagence', 'Idsuccursale', 'est_actif'] as $key) {
+            if (isset($filters[$key])) {
+                $users->where($key, $filters[$key]);
             }
-
-            return response()->json($users);
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
         }
+        if (isset($filters['q'])) {
+            $like = '%'.$filters['q'].'%';
+            $users->where(fn ($q) => $q->where('name', 'like', $like)->orWhere('prenom', 'like', $like)
+                ->orWhere('telephone', 'like', $like)->orWhere('email', 'like', $like));
+        }
+
+        return $users->latest('id')->paginate(20)->withQueryString();
     }
 
-    /**
-     * Voir un utilisateur spécifique
-     */
-    public function show(Request $request, $id)
+    public function show(Request $request, int $id)
     {
-        try {
-            $user = $request->user();
-            $targetUser = User::findOrFail($id);
-
-            if (!$this->isSuperAdmin($user) && $targetUser->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            return response()->json($targetUser);
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return $this->accounts($request)->with(['agence:Idagence,nom', 'succursale:Idsuccursale,nom'])->findOrFail($id);
     }
 
-    /**
-     * Créer un admin_agence (super_admin uniquement)
-     */
     public function storeAdminAgence(Request $request)
     {
-        try {
-            $user = $request->user();
+        abort_unless($request->user()->role_enum === 'superAdmin', 403);
 
-            if (!$this->isSuperAdmin($user)) {
-                return response()->json(['message' => 'Seul un super_admin peut créer un admin_agence'], 403);
-            }
-
-            $validator = Validator::make($request->all(), [
-                'name' => 'required|string|max:255',
-                'prenom' => 'nullable|string|max:255',
-                'email' => 'required|email|unique:users,email',
-                'password' => 'required|min:6|confirmed',
-                'telephone' => 'required|string|max:20',
-                'Idagence' => 'required|exists:agences,Idagence',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            $newUser = User::create([
-                'name' => $request->name,
-                'prenom' => $request->prenom ?? '',
-                'email' => $request->email,
-                'password' => Hash::make($request->password),
-                'telephone' => $request->telephone,
-                'role_enum' => 'adminAgence',
-                'photo' => 'default-avatar.png',
-                'Idagence' => $request->Idagence,
-            ]);
-
-            return response()->json([
-                'message' => 'Admin agence créé avec succès',
-                'user' => $newUser
-            ], 201);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return $this->createAccount($request, 'adminAgence');
     }
 
-    /**
-     * Vérifier la limite d'utilisateurs staff pour une agence
-     */
-    private function checkUserLimit($agenceId)
-    {
-        $agence = \App\Models\Agence::findOrFail($agenceId);
-        $plan = $agence->plan_enum ?: 'starter';
-        
-        // Chercher la limite dans la table abonnements
-        $abonnement = \App\Models\Abonnement::where('slug', $plan)->first();
-        $max = $abonnement ? $abonnement->max_utilisateurs : 2;
-
-        // Compter les utilisateurs liés à cette agence (excluant l'admin principal si nécessaire, mais ici on compte tout le staff)
-        $currentCount = User::where('Idagence', $agenceId)->count();
-
-        if ($currentCount >= $max) {
-            return [
-                'allowed' => false,
-                'message' => "Limite d'utilisateurs atteinte pour votre plan ({$plan}). Maximum autorisé : {$max}."
-            ];
-        }
-
-        return ['allowed' => true];
-    }
-
-    /**
-     * Créer un dispatcher (admin_agence ou super_admin)
-     */
     public function storeDispatcher(Request $request)
     {
-        try {
-            $user = $request->user();
+        $request->validate(['role_enum' => 'sometimes|in:dispatcher,comptable,chauffeur']);
 
-            if (!$this->isSuperAdmin($user) && !$this->isAdminAgence($user)) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            // Déterminer l'Idagence
-            $agenceId = $this->isSuperAdmin($user) ? $request->Idagence : $user->Idagence;
-
-            if (!$agenceId) {
-                return response()->json(['message' => 'Idagence requis'], 422);
-            }
-
-            // --- VÉRIFICATION LIMITE ---
-            $limitCheck = $this->checkUserLimit($agenceId);
-            if (!$limitCheck['allowed']) {
-                return response()->json(['message' => $limitCheck['message']], 403);
-            }
-            // ---------------------------
-
-            $validator = Validator::make($request->all(), [
-                'name' => 'required|string|max:255',
-                'prenom' => 'nullable|string|max:255',
-                'email' => 'required|email|unique:users,email',
-                'password' => 'required|min:6|confirmed',
-                'telephone' => 'required|string|max:20',
-                'role_enum' => 'nullable|string|in:dispatcher,comptable,chauffeur',
-                'Idsuccursale' => 'nullable|exists:succursales,Idsuccursale',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            // Vérifier que la succursale fait bien partie de l'agence pour un adminAgence
-            if ($request->filled('Idsuccursale') && $this->isAdminAgence($user)) {
-                $succursale = \App\Models\Succursale::findOrFail($request->Idsuccursale);
-                if ($succursale->Idagence !== $user->Idagence) {
-                    return response()->json(['message' => 'La succursale ne fait pas partie de votre agence'], 403);
-                }
-            }
-
-            $newUser = User::create([
-                'name' => $request->name,
-                'prenom' => $request->prenom ?? '',
-                'email' => $request->email,
-                'password' => Hash::make($request->password),
-                'telephone' => $request->telephone,
-                'role_enum' => $request->role_enum ?? 'dispatcher',
-                'photo' => 'default-avatar.png',
-                'Idagence' => $agenceId,
-                'Idsuccursale' => $request->Idsuccursale,
-            ]);
-
-            return response()->json([
-                'message' => 'Collaborateur créé avec succès',
-                'user' => $newUser
-            ], 201);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return $this->createAccount($request, $request->input('role_enum', 'dispatcher'));
     }
 
-    /**
-     * Créer un admin_succursale (admin_agence ou super_admin)
-     */
     public function storeAdminSuccursale(Request $request)
     {
-        try {
-            $user = $request->user();
-
-            // Only superAdmin or adminAgence can create an adminSuccursale
-            if (!$this->isSuperAdmin($user) && !$this->isAdminAgence($user)) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            // Determine Idagence
-            $agenceId = $this->isSuperAdmin($user) ? $request->Idagence : $user->Idagence;
-
-            if (!$agenceId) {
-                return response()->json(['message' => 'Idagence requis'], 422);
-            }
-
-            // --- VÉRIFICATION LIMITE ---
-            $limitCheck = $this->checkUserLimit($agenceId);
-            if (!$limitCheck['allowed']) {
-                return response()->json(['message' => $limitCheck['message']], 403);
-            }
-            // ---------------------------
-
-            // Validate request
-            $validator = Validator::make($request->all(), [
-                'name' => 'required|string|max:255',
-                'prenom' => 'nullable|string|max:255',
-                'email' => 'required|email|unique:users,email',
-                'password' => 'required|min:6|confirmed',
-                'telephone' => 'required|string|max:20',
-                'Idagence' => $this->isSuperAdmin($user) ? 'required|exists:agences,Idagence' : 'nullable',
-                'Idsuccursale' => 'required|exists:succursales,Idsuccursale',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            // Check if the provided succursale belongs to the agency (for adminAgence)
-            if ($this->isAdminAgence($user)) {
-                $succursale = \App\Models\Succursale::findOrFail($request->Idsuccursale);
-                if ($succursale->Idagence !== $user->Idagence) {
-                    return response()->json(['message' => 'La succursale ne fait pas partie de votre agence'], 403);
-                }
-            }
-
-            $newUser = User::create([
-                'name' => $request->name,
-                'prenom' => $request->prenom ?? '',
-                'email' => $request->email,
-                'password' => Hash::make($request->password),
-                'telephone' => $request->telephone,
-                'role_enum' => 'adminSuccursale',
-                'photo' => 'default-avatar.png',
-                'Idagence' => $agenceId,
-                'Idsuccursale' => $request->Idsuccursale,
-            ]);
-
-            return response()->json([
-                'message' => 'Admin succursale créé avec succès',
-                'user' => $newUser
-            ], 201);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return $this->createAccount($request, 'adminSuccursale');
     }
 
-    /**
-     * Modifier un utilisateur
-     */
-    public function update(Request $request, $id)
+    private function fields(Request $request, ?User $target = null): array
     {
-        try {
-            $user = $request->user();
-            $targetUser = User::findOrFail($id);
-
-            if (!$this->isSuperAdmin($user) && $targetUser->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            $validator = Validator::make($request->all(), [
-                'name' => 'sometimes|string|max:255',
-                'prenom' => 'sometimes|string|max:255',
-                'email' => 'sometimes|email|unique:users,email,' . $id,
-                'telephone' => 'sometimes|string|max:20',
-                'password' => 'sometimes|min:6|confirmed',
-                'role_enum' => 'sometimes|in:adminAgence,dispatcher,chauffeur,adminSuccursale,comptable',
-                'Idagence' => 'sometimes|exists:agences,Idagence',
-                'Idsuccursale' => 'sometimes|nullable|exists:succursales,Idsuccursale',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            // Vérifier que la succursale fait bien partie de l'agence pour un adminAgence
-            if ($request->has('Idsuccursale') && $request->Idsuccursale !== null && $this->isAdminAgence($user)) {
-                $succursale = \App\Models\Succursale::findOrFail($request->Idsuccursale);
-                if ($succursale->Idagence !== $user->Idagence) {
-                    return response()->json(['message' => 'La succursale ne fait pas partie de votre agence'], 403);
-                }
-            }
-
-            $data = $request->all();
-            if (isset($data['password'])) {
-                $data['password'] = Hash::make($data['password']);
-            }
-
-            if (!isset($data['photo'])) {
-                $data['photo'] = $targetUser->photo ?? 'default-avatar.png';
-            }
-
-            $targetUser->update($data);
-
-            return response()->json([
-                'message' => 'Utilisateur mis à jour',
-                'user' => $targetUser
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
+        $required = $target ? 'sometimes|required' : 'required';
+        $data = $request->validate([
+            'name' => "$required|string|max:255",
+            'prenom' => 'nullable|string|max:100',
+            'email' => [...explode('|', $required), 'email', 'max:255', Rule::unique('users')->ignore($target)],
+            'telephone' => "$required|string|max:20",
+            'password' => "$required|string|min:6|confirmed",
+            'Idagence' => 'sometimes|required|integer|exists:agences,Idagence',
+            'Idsuccursale' => 'nullable|integer|min:1',
+        ], [
+            'email.unique' => 'Cette adresse e-mail est déjà utilisée.',
+            'password.confirmed' => 'Les mots de passe ne correspondent pas.',
+        ]);
+        if (array_key_exists('prenom', $data) || !$target) {
+            $data['prenom'] ??= '';
         }
+        if (isset($data['password'])) {
+            $data['password'] = Hash::make($data['password']);
+        }
+
+        return $data;
     }
 
-    /**
-     * Supprimer un utilisateur
-     */
-    public function destroy(Request $request, $id)
+    private function assignment(Request $request, array $data, string $role, ?User $target = null): array
     {
-        try {
-            $user = $request->user();
-            $targetUser = User::findOrFail($id);
-
-            if (!$this->isSuperAdmin($user) && $targetUser->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            if ($user->id == $id) {
-                return response()->json(['message' => 'Vous ne pouvez pas supprimer votre propre compte'], 403);
-            }
-
-            $targetUser->delete();
-
-            return response()->json(['message' => 'Utilisateur supprimé avec succès']);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
+        $actor = $request->user();
+        $agency = (int) ($data['Idagence'] ?? $target?->Idagence ?? $actor->Idagence);
+        abort_if($actor->role_enum !== 'superAdmin' && $agency !== $actor->Idagence, 403, 'Agence non autorisée.');
+        abort_unless($agency, 422, 'Agence requise.');
+        $branch = array_key_exists('Idsuccursale', $data) ? $data['Idsuccursale'] : $target?->Idsuccursale;
+        abort_if($role === 'adminSuccursale' && !$branch, 422, 'Sélectionnez une succursale.');
+        abort_if($role === 'adminAgence' && $branch, 422, 'Un administrateur d’agence couvre toute son agence.');
+        if ($branch) {
+            abort_unless(Succursale::where('Idagence', $agency)->whereKey($branch)->exists(),
+                422, 'La succursale doit appartenir à cette agence.');
         }
+        if ($target && $agency !== $target->Idagence) {
+            abort_if($this->hasHistory($target), 409, 'Ce compte possède des données dans son agence actuelle.');
+            $destination = Agence::lockForUpdate()->findOrFail($agency);
+            $plan = Abonnement::where('slug', $destination->plan_enum)->firstOrFail();
+            abort_if($destination->users()->count() >= $plan->max_utilisateurs, 403, 'Quota de destination atteint.');
+        }
+
+        return ['Idagence' => $agency, 'Idsuccursale' => $branch, 'role_enum' => $role];
     }
 
-    /**
-    /**
-     * Changer le mot de passe de l'utilisateur connecté
-     */
+    private function createAccount(Request $request, string $role)
+    {
+        $data = $this->fields($request);
+        $user = User::create(array_merge($data, $this->assignment($request, $data, $role),
+            ['photo' => 'default-avatar.png', 'est_actif' => true]));
+
+        return response()->json(['message' => 'Compte créé', 'user' => $user], 201);
+    }
+
+    private function hasHistory(User $user): bool
+    {
+        foreach (['clients', 'chauffeurs', 'tickets_supps', 'recoit'] as $table) {
+            if (DB::table($table)->where('Idutilisateur', $user->id)->exists()) {
+                return true;
+            }
+        }
+
+        return DB::table('historique_abonnements')->where('user_id', $user->id)->exists();
+    }
+
+    private function checkManager(User $target): void
+    {
+        abort_if(Succursale::where('Idmanager', $target->id)->exists(), 409,
+            'Retirez d’abord ce responsable de la fiche de sa succursale.');
+    }
+
+    public function update(Request $request, int $id)
+    {
+        return DB::transaction(function () use ($request, $id) {
+            $target = $this->editable($request, $id);
+            $role = $request->input('role_enum', $target->role_enum);
+            if ($role !== $target->role_enum) {
+                $roles = ['adminSuccursale', 'dispatcher'];
+                abort_unless(in_array($role, $roles, true) && in_array($target->role_enum, $roles, true),
+                    403, 'Changement de rôle non autorisé.');
+            }
+            $data = $this->fields($request, $target);
+            $target->fill(array_merge($data, $this->assignment($request, $data, $role, $target)));
+            if ($target->isDirty(['Idsuccursale', 'Idagence', 'role_enum'])) {
+                $this->checkManager($target);
+            }
+            if ($target->isDirty(['password', 'role_enum', 'Idagence', 'Idsuccursale', 'email'])) {
+                $target->tokens()->delete();
+            }
+            $target->save();
+
+            return ['message' => 'Compte modifié', 'user' => $target];
+        });
+    }
+
+    public function destroy(Request $request, int $id)
+    {
+        return DB::transaction(function () use ($request, $id) {
+            $target = $this->editable($request, $id);
+            $this->checkManager($target);
+            abort_if($this->hasHistory($target), 409, 'Ce compte possède un historique. Désactivez-le pour le conserver.');
+            $target->tokens()->delete();
+            $target->delete();
+
+            return ['message' => 'Compte supprimé'];
+        });
+    }
+
+    public function toggleStatus(Request $request, int $id)
+    {
+        return DB::transaction(function () use ($request, $id) {
+            $target = $this->editable($request, $id);
+            $data = $request->validate(['est_actif' => 'sometimes|required|boolean']);
+            $target->est_actif = $data['est_actif'] ?? !$target->est_actif;
+            if (!$target->est_actif) {
+                $this->checkManager($target);
+                $target->tokens()->delete();
+            }
+            $target->save();
+
+            return ['message' => 'Statut mis à jour', 'user' => $target];
+        });
+    }
+
     public function changePassword(Request $request)
     {
-        try {
-            $user = $request->user();
+        $data = $request->validate([
+            'current_password' => 'required|string',
+            'new_password' => 'required|string|min:6|confirmed|different:current_password',
+        ], [
+            'new_password.confirmed' => 'Les mots de passe ne correspondent pas.',
+            'new_password.different' => 'Choisissez un mot de passe différent.',
+        ]);
+        $user = $request->user();
+        abort_unless(Hash::check($data['current_password'], $user->password), 422, 'Mot de passe actuel incorrect.');
+        DB::transaction(function () use ($user, $data) {
+            $user->update(['password' => Hash::make($data['new_password'])]);
+            $current = $user->currentAccessToken();
+            $user->tokens()->when($current instanceof \Laravel\Sanctum\PersonalAccessToken,
+                fn ($query) => $query->whereKeyNot($current->getKey()))->delete();
+        });
 
-            $validator = Validator::make($request->all(), [
-                'current_password' => 'required',
-                'new_password' => 'required|min:6|confirmed',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            if (!Hash::check($request->current_password, $user->password)) {
-                return response()->json([
-                    'message' => 'Le mot de passe actuel est incorrect'
-                ], 422);
-            }
-
-            $user->password = Hash::make($request->new_password);
-            $user->must_change_password = false; // Réinitialiser le flag si présent
-            $user->save();
-
-            return response()->json([
-                'message' => 'Mot de passe mis à jour avec succès'
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage()
-            ], 500);
-        }
-    }
-
-    /**
-     * Activer/Désactiver un compte utilisateur (admin uniquement)
-     */
-    public function toggleStatus(Request $request, $id)
-    {
-        try {
-            $user = $request->user();
-            $targetUser = User::findOrFail($id);
-
-            // 1. Vérifier les droits d’accès à l’utilisateur cible (agence)
-            if (!$this->isSuperAdmin($user) && $targetUser->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            // 2. 🔒 Un admin_agence ne peut pas désactiver un autre admin_agence
-            if ($this->isAdminAgence($user) && $targetUser->role_enum === 'adminAgence') {
-                return response()->json([
-                    'message' => 'Vous ne pouvez pas désactiver un autre administrateur d\'agence'
-                ], 403);
-            }
-
-            // 3. Inverser le statut
-            $targetUser->est_actif = !$targetUser->est_actif;
-            $targetUser->save();
-
-            $status = $targetUser->est_actif ? 'activé' : 'désactivé';
-
-            return response()->json([
-                'message' => "Compte {$status} avec succès",
-                'user' => $targetUser
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return ['message' => 'Mot de passe modifié'];
     }
 }

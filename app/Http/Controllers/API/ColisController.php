@@ -3,254 +3,200 @@
 namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
-use App\Models\Colis;
 use App\Models\Client;
+use App\Models\Colis;
+use App\Models\Course;
+use App\Models\Succursale;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\DB;
 
 class ColisController extends Controller
 {
-    public function __construct()
+    private function scope(Request $request)
     {
-        $this->middleware('auth:sanctum');
+        $actor = $request->user();
+        abort_unless(in_array($actor->role_enum, ['superAdmin', 'adminAgence', 'dispatcher', 'adminSuccursale']), 403);
+        $query = Colis::query();
+        if ($actor->role_enum !== 'superAdmin') {
+            abort_unless($actor->Idagence, 403);
+            abort_if($actor->role_enum === 'adminSuccursale' && !$actor->Idsuccursale, 403);
+            $query->where('Idagence', $actor->Idagence);
+            if ($actor->Idsuccursale) {
+                $query->where('Idsuccursale', $actor->Idsuccursale);
+            }
+        }
+        return $query;
     }
 
-    /**
-     * Liste des colis filtrés par agence
-     */
     public function index(Request $request)
     {
-        try {
-            $user = $request->user();
-            $query = Colis::query()->with(['client', 'courses']);
-
-            // Filtrage par agence
-            if ($user->role_enum !== 'superAdmin') {
-                $query->where('Idagence', $user->Idagence);
-
-                // Restriction par succursale si applicable
-                if ($user->Idsuccursale) {
-                    $query->whereHas('courses', function($q) use ($user) {
-                        $q->where('Idsuccursale', $user->Idsuccursale);
-                    });
-                }
+        $query = $this->scope($request);
+        $request->validate(['statut' => 'sometimes|in:enregistre,en_transit,livre,recupere',
+            'code' => 'nullable|string|max:50', 'page' => 'sometimes|integer|min:1']);
+        foreach (['Idagence', 'Idsuccursale'] as $key) {
+            if ($request->filled($key)) {
+                $query->where($key, $request->integer($key));
             }
-
-            // Filtres
-            if ($request->has('statut')) {
-                $query->where('statut_enum', $request->statut);
-            }
-
-            if ($request->has('code')) {
-                $query->where('CodeColis', 'LIKE', '%' . $request->code . '%');
-            }
-
-            $colis = $query->latest()->paginate(20);
-
-            return response()->json([
-                'success' => true,
-                'data' => $colis
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage()
-            ], 500);
         }
+        if ($request->filled('statut')) {
+            $query->where('statut_enum', $request->statut);
+        }
+        if ($request->filled('code')) {
+            $like = '%'.$request->string('code').'%';
+            $query->where(fn ($q) => $q->where('CodeColis', 'like', $like)
+                ->orWhere('nomExpediteur', 'like', $like)->orWhere('nomDestinateur', 'like', $like));
+        }
+        if ($request->filled('pour_course')) {
+            $course = Course::findOrFail($request->integer('pour_course'));
+            $actor = $request->user();
+            abort_if($actor->role_enum !== 'superAdmin' && ($actor->Idagence !== $course->Idagence ||
+                ($actor->Idsuccursale && $actor->Idsuccursale !== $course->Idsuccursale)), 403);
+            $query->where('Idagence', $course->Idagence)->where('Idsuccursale', $course->Idsuccursale);
+        }
+        if ($request->boolean('libre')) {
+            $query->where('statut_enum', 'enregistre')->whereDoesntHave('courses', fn ($q) => $q->where('courses.statut_enum', '!=', 'annulee'));
+        }
+        return ['success' => true, 'data' => $query->with(['client', 'courses', 'passager'])->latest('Idcolis')->paginate(20)];
     }
 
-    /**
-     * Enregistrement d'un nouveau colis
-     */
+    public function show(Request $request, $id)
+    {
+        return ['success' => true, 'data' => $this->scope($request)->with(['client', 'courses', 'passager'])->findOrFail($id)];
+    }
+
+    private function digest(Colis $parcel, string $code): string
+    {
+        return rtrim(base64_encode(hash_hmac('sha256', $parcel->CodeColis.'|'.$code, config('app.key'), true)), '=');
+    }
+
+    private function generate(Colis $parcel): string
+    {
+        $otp = (string) random_int(100000, 999999);
+        $parcel->Otp_valide = $this->digest($parcel, $otp);
+        $parcel->Otp_genere = now();
+        $parcel->essais_otp = 0;
+        $parcel->save();
+        return $otp;
+    }
+
     public function store(Request $request)
     {
-        try {
-            $user = $request->user();
-
-            $validator = Validator::make($request->all(), [
-                'nomExpediteur' => 'required|string|max:50',
-                'TelephoneExpedit' => 'required|string|max:50',
-                'nomDestinateur' => 'required|string|max:50',
-                'Description' => 'nullable|string|max:255',
-                'Poids' => 'required|numeric|min:0.1',
-                'prix' => 'required|numeric|min:0',
-                'devise' => 'nullable|string|max:5',
-                'methode_calcul_prix' => 'nullable|in:poids,manuel',
-                'Idclient' => 'nullable|exists:clients,Idclient',
-                'Idcource' => 'nullable|exists:courses,Idcource',
-                'statut_enum' => 'nullable|in:enregistre,en_transit,livre,recupere',
-                'Idagence' => $user->role_enum === 'superAdmin' ? 'required|exists:agences,Idagence' : 'nullable'
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
+        $this->scope($request);
+        $user = $request->user();
+        $root = $user->role_enum === 'superAdmin';
+        $data = $request->validate([
+            'reference' => 'nullable|string|max:64',
+            'nomExpediteur' => 'required|string|max:50',
+            'TelephoneExpedit' => 'required|string|max:50',
+            'nomDestinateur' => 'required|string|max:50',
+            'telephone_destinataire' => 'nullable|string|max:50',
+            'Description' => 'nullable|string|max:50',
+            'Poids' => 'required|numeric|decimal:0,2|min:0.1|max:999999',
+            'methode_calcul_prix' => 'sometimes|in:poids,manuel',
+            'tarif_kg' => 'required_if:methode_calcul_prix,poids|nullable|numeric|decimal:0,2|min:0|max:9999999',
+            'prix' => 'required_unless:methode_calcul_prix,poids|numeric|decimal:0,2|min:0|max:9999999999999.99',
+            'devise' => 'sometimes|in:CDF,USD',
+            'Idclient' => 'nullable|integer', 'Idpassager' => 'nullable|integer',
+            'Idagence' => ($root ? 'required' : 'sometimes').'|integer|exists:agences,Idagence',
+            'Idsuccursale' => 'nullable|integer', 'Idcource' => 'required_with:Idpassager|nullable|integer',
+            'statut_enum' => 'sometimes|in:enregistre',
+        ]);
+        $agency = $root ? $data['Idagence'] : $user->Idagence;
+        $branch = (!$root && $user->Idsuccursale) ? $user->Idsuccursale : ($data['Idsuccursale'] ?? null);
+        abort_if(isset($data['Idagence']) && $data['Idagence'] != $agency, 403);
+        return DB::transaction(function () use ($user, $data, $agency, $branch) {
+            $course = null;
+            if (isset($data['Idcource'])) {
+                $course = Course::where('Idagence', $agency)->when($branch, fn ($q) => $q->where('Idsuccursale', $branch))
+                    ->lockForUpdate()->findOrFail($data['Idcource']);
+                $branch = $course->Idsuccursale;
+                abort_unless($course->statut_enum === 'en_attente', 409, 'Course déjà partie ou clôturée.');
+                if (isset($data['Idpassager'])) {
+                    abort_unless($course->passagers()->whereNull('annule_le')->whereKey($data['Idpassager'])->exists(),
+                        422, 'Passager absent ou réservation annulée.');
+                }
             }
-
-            // Génération d'un code colis unique et d'un OTP
-            $codeColis = 'MOT-' . strtoupper(Str::random(8));
-            $otp = rand(1000, 9999);
-
-            $agenceId = ($user->role_enum === 'superAdmin') ? $request->Idagence : $user->Idagence;
-            $clientId = $request->Idclient;
-            if (!$clientId) {
-                $client = Client::firstOrCreate(
-                    [
-                        'telephoneClient' => $request->TelephoneExpedit,
-                        'Idagence' => $agenceId,
-                    ],
-                    [
-                        'nomClient' => $request->nomExpediteur,
-                        'emailClient' => null,
-                        'DateInscription' => now(),
-                        'typeClient_ENUM' => 'particulier',
-                        'Idutilisateur' => $user->id,
-                    ]
-                );
-                $clientId = $client->Idclient;
+            if ($branch) {
+                abort_unless(Succursale::whereKey($branch)->where('Idagence', $agency)->exists(), 422, 'Succursale hors agence.');
             }
-
-            $data = [
-                'nomExpediteur' => $request->nomExpediteur,
-                'TelephoneExpedit' => $request->TelephoneExpedit,
-                'nomDestinateur' => $request->nomDestinateur,
-                'CodeColis' => $codeColis,
-                'Otp_valide' => $otp,
-                'Otp_genere' => now(),
-                'statut_enum' => $request->statut_enum ?? 'enregistre',
-                'Description' => $request->Description,
-                'Poids' => $request->Poids,
-                'prix' => $request->prix,
-                'devise' => $request->devise ?? 'CDF',
-                'methode_calcul_prix' => $request->methode_calcul_prix ?? 'manuel',
-                'Idclient' => $clientId,
-                'Idagence' => $agenceId
-            ];
-
-            $colis = Colis::create($data);
-
-            // Création d'une transaction financière pour le colis
-            \App\Models\TransactionFinance::create([
-                'montant' => $request->prix,
-                'devise' => $request->devise ?? 'CDF',
-                'mode_paiement_Enum' => $request->mode_paiement ?? 'especes',
-                'Type_Transaction_Enum' => 'colis',
-                'description' => "Enregistrement colis " . $codeColis,
-                'Date_Paiement' => now(),
-                'Idagence' => $data['Idagence']
-            ]);
-
-            // Association directe avec une course
-            if ($request->has('Idcource')) {
-                $colis->courses()->attach($request->Idcource, ['date_transport' => now()]);
+            if (isset($data['reference'])) {
+                abort_if(Colis::where('reference', $data['reference'])->exists(), 409, 'Envoi déjà enregistré. Consultez la liste.');
             }
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Colis enregistré avec succès',
-                'data' => $colis,
-                'otp' => $otp // À envoyer par SMS en production
-            ], 201);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage()
-            ], 500);
-        }
+            if (isset($data['Idclient'])) {
+                abort_unless(Client::whereKey($data['Idclient'])->where('Idagence', $agency)->exists(), 422, 'Client hors agence.');
+            } else {
+                $data['Idclient'] = Client::firstOrCreate([
+                    'telephoneClient' => $data['TelephoneExpedit'], 'Idagence' => $agency, 'nomClient' => $data['nomExpediteur'],
+                ], ['DateInscription' => now(), 'typeClient_ENUM' => 'particulier', 'Idutilisateur' => $user->id])->getKey();
+            }
+            if (($data['methode_calcul_prix'] ?? 'manuel') === 'poids') {
+                $data['prix'] = round($data['Poids'] * $data['tarif_kg'], 2);
+            } else {
+                $data['tarif_kg'] = null;
+            }
+            unset($data['Idcource']);
+            $data['Idagence'] = $agency;
+            $data['Idsuccursale'] = $branch;
+            $data['reference'] ??= bin2hex(random_bytes(16));
+            $data['CodeColis'] = 'MOT-'.strtoupper(bin2hex(random_bytes(6)));
+            $parcel = new Colis($data + ['statut_enum' => 'enregistre', 'devise' => 'CDF', 'methode_calcul_prix' => 'manuel']);
+            $otp = $this->generate($parcel);
+            if ($course) {
+                $course->attachParcels([$parcel->getKey()]);
+            }
+            return response()->json(['success' => true, 'data' => $parcel, 'otp' => $otp], 201);
+        });
     }
 
-    /**
-     * Détails d'un colis
-     */
-    public function show($id)
+    public function renew(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $colis = Colis::with(['client', 'courses'])->findOrFail($id);
-
-            if ($user->role_enum !== 'superAdmin' && $colis->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            return response()->json([
-                'success' => true,
-                'data' => $colis
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => 'Colis non trouvé'], 404);
-        }
+        abort_unless(in_array($request->user()->role_enum, ['adminAgence', 'superAdmin']), 403);
+        return DB::transaction(function () use ($request, $id) {
+            $parcel = $this->scope($request)->lockForUpdate()->findOrFail($id);
+            abort_unless(in_array($parcel->statut_enum, ['enregistre', 'en_transit']), 409, 'Remise déjà effectuée.');
+            return ['otp' => $this->generate($parcel)];
+        });
     }
 
-    /**
-     * Mise à jour du statut d'un colis
-     */
     public function update(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $colis = Colis::findOrFail($id);
-
-            if ($user->role_enum !== 'superAdmin' && $colis->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
+        $data = $request->validate(['statut_enum' => 'required|in:livre,recupere', 'otp_saisi' => 'required_if:statut_enum,livre|digits_between:4,6']);
+        return DB::transaction(function () use ($request, $id, $data) {
+            $parcel = $this->scope($request)->lockForUpdate()->findOrFail($id);
+            if ($data['statut_enum'] === 'livre') {
+                abort_unless($parcel->statut_enum === 'en_transit' && $parcel->courses()->where('courses.statut_enum', 'termine')->exists(),
+                    409, 'Terminez le trajet avant la remise.');
+                abort_if(!$parcel->Otp_genere || !$parcel->Otp_valide || $parcel->Otp_genere->lt(now()->subDays(7)) ||
+                    $parcel->essais_otp >= 5, 422, 'Demandez un nouveau code à un administrateur.');
+                $code = (string) $data['otp_saisi'];
+                $valid = preg_match('/^\d{4,6}$/', $parcel->Otp_valide)
+                    ? hash_equals($parcel->Otp_valide, $code)
+                    : hash_equals($parcel->Otp_valide, $this->digest($parcel, $code));
+                if (!$valid) {
+                    $parcel->increment('essais_otp');
+                    return response()->json(['message' => 'Code de remise incorrect.'], 422);
+                }
+                $parcel->Otp_valide = null;
+                $parcel->livre_le = now();
+            } else {
+                abort_unless($parcel->statut_enum === 'livre', 409, 'Validez le code de remise au préalable.');
+                $parcel->recupere_le = now();
             }
-
-            $validator = Validator::make($request->all(), [
-                'statut_enum' => 'required|in:enregistre,en_transit,livre,recupere',
-                'otp_saisi' => 'required_if:statut_enum,livre|string'
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            // Validation OTP pour livraison
-            if ($request->statut_enum === 'livre' && $request->otp_saisi !== $colis->Otp_valide) {
-                return response()->json(['message' => 'Code OTP incorrect'], 400);
-            }
-
-            $colis->update($request->only(['statut_enum', 'Description', 'Poids']));
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Statut du colis mis à jour',
-                'data' => $colis
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+            $parcel->statut_enum = $data['statut_enum'];
+            $parcel->save();
+            return ['success' => true, 'data' => $parcel];
+        });
     }
 
-    /**
-     * Suppression
-     */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $colis = Colis::findOrFail($id);
-
-            if (!in_array($user->role_enum, ['superAdmin', 'adminAgence'])) {
-                return response()->json(['message' => 'Permission insuffisante'], 403);
-            }
-
-            if ($user->role_enum === 'adminAgence' && $colis->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            $colis->delete();
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Colis supprimé'
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => 'Erreur lors de la suppression'], 500);
-        }
+        abort_unless(in_array($request->user()->role_enum, ['adminAgence', 'superAdmin']), 403);
+        return DB::transaction(function () use ($request, $id) {
+            $parcel = $this->scope($request)->lockForUpdate()->findOrFail($id);
+            abort_if($parcel->statut_enum !== 'enregistre' || $parcel->courses()->exists() || !$parcel->reference,
+                409, 'Suppression impossible pour un envoi historique ou affecté.');
+            $parcel->delete();
+            return ['success' => true, 'message' => 'Colis supprimé'];
+        });
     }
 }

@@ -6,89 +6,100 @@ use App\Http\Controllers\Controller;
 use App\Models\Agence;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use App\Models\Abonnement;
 
 class AgenceController extends Controller
 {
     public function __construct()
     {
         $this->middleware('auth:sanctum')->except(['registerFull']);
-        $this->middleware('role:superAdmin')->only(['store', 'update', 'destroy']);
+        $this->middleware('role:superAdmin')->only(['index', 'show', 'store', 'update', 'destroy', 'toggleStatus', 'updatePlan']);
     }
 
     
     public function index(Request $request)
     {
+        $filters = $request->validate([
+            'statut_enum' => 'nullable|in:actif,suspendu,ferme',
+            'plan_enum' => 'nullable|in:starter,business,enterprise',
+            'q' => 'nullable|string|max:100',
+        ]);
         $query = Agence::query();
-
-        // Si un filtre statut est présent, on l’applique
-        if ($request->has('statut_enum')) {
-            $query->where('statut_enum', $request->statut_enum);
+        foreach (['statut_enum', 'plan_enum'] as $key) {
+            if (isset($filters[$key])) {
+                $query->where($key, $filters[$key]);
+            }
+        }
+        if (isset($filters['q'])) {
+            $like = '%'.$filters['q'].'%';
+            $query->where(fn ($q) => $q->where('nom', 'like', $like)
+                ->orWhere('email', 'like', $like)->orWhere('telephone', 'like', $like));
         }
 
-        // Pagination (10 par page par exemple)
-        $agences = $query->paginate(10);
-
-        return response()->json($agences);
+        return $query->orderByDesc('Idagence')->paginate(10)->withQueryString();
     }
 
-
-    // Voir une agence
     public function show($id)
     {
-        $agence = Agence::findOrFail($id);
-        return response()->json($agence);
+        $agency = Agence::withCount(['succursales', 'vehicules', 'chauffeurs', 'courses'])->findOrFail($id);
+        $agency->setRelation('administrateurs', $agency->users()->where('role_enum', 'adminAgence')
+            ->get(['id', 'name', 'email', 'est_actif']));
+
+        return response()->json($agency);
     }
 
-    // Créer une agence (super_admin uniquement)
+    private function agencyData(Request $request, ?Agence $agency = null): array
+    {
+        $required = $agency ? 'sometimes|required' : 'required';
+        $data = $request->validate([
+            'nom' => "$required|string|max:50",
+            'slug' => [...explode('|', $required), 'string', 'max:50', Rule::unique('agences')->ignore($agency)],
+            'email' => [...explode('|', $required), 'email', 'max:50', Rule::unique('agences')->ignore($agency)],
+            'telephone' => "$required|string|max:20",
+            'adresse' => 'nullable|string|max:50',
+            'logo_url' => 'nullable|string|max:50',
+            'plan_enum' => 'sometimes|required|in:starter,business,enterprise',
+            'statut_enum' => 'sometimes|required|in:actif,suspendu,ferme',
+            'ExpirationDate' => 'nullable|date',
+            'IdAbonnement' => 'nullable|integer|exists:abonnements,IdAbonnement',
+        ], [
+            'email.unique' => 'Cette adresse e-mail est déjà utilisée.',
+            'slug.unique' => 'Cet identifiant est déjà utilisé. Choisissez un autre identifiant.',
+        ]);
+
+        if (!$agency || isset($data['plan_enum']) || isset($data['IdAbonnement'])) {
+            $plan = $data['plan_enum'] ?? $agency?->plan_enum ?? 'starter';
+            $subscription = Abonnement::where('slug', $plan)->first();
+            if (isset($data['IdAbonnement']) && (int) $data['IdAbonnement'] !== $subscription?->getKey()) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'IdAbonnement' => 'L’abonnement ne correspond pas à la formule.',
+                ]);
+            }
+            if ($agency && $agency->plan_enum !== $plan && $subscription) {
+                foreach ($agency->consumption() as $key => $count) {
+                    if ($count > $subscription->{'max_'.$key}) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'plan_enum' => "La formule ne couvre pas les $count $key déjà enregistrés.",
+                        ]);
+                    }
+                }
+            }
+            $data['plan_enum'] = $plan;
+            $data['IdAbonnement'] = $subscription?->getKey();
+        }
+
+        return $data;
+    }
+
     public function store(Request $request)
     {
-        try {
-            $validator = Validator::make($request->all(), [
-                'nom' => 'required|string|max:100',
-                'slug' => 'required|string|max:100|unique:agences',
-                'email' => 'required|email|unique:agences',
-                'telephone' => 'required|string|max:20',
-                'adresse' => 'nullable|string',
-                'logo_url' => 'nullable|string',
-                'plan_enum' => 'nullable|in:starter,business,enterprise',
-                'statut_enum' => 'nullable|in:actif,suspendu,ferme',
-                'ExpirationDate' => 'nullable|date',
-                'IdAbonnement' => 'nullable|exists:abonnements,IdAbonnement',
-            ]);
+        $agency = Agence::create($this->agencyData($request));
 
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            $agence = Agence::create([
-                'nom' => $request->nom,
-                'slug' => $request->slug,
-                'email' => $request->email,
-                'telephone' => $request->telephone,
-                'adresse' => $request->adresse,
-                'logo_url' => $request->logo_url,
-                'plan_enum' => $request->plan_enum ?? 'starter',
-                'statut_enum' => $request->statut_enum ?? 'actif',
-                'ExpirationDate' => $request->ExpirationDate,
-                'IdAbonnement' => $request->IdAbonnement,
-            ]);
-
-            return response()->json([
-                'message' => 'Agence créée avec succès',
-                'agence' => $agence
-            ], 201);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return response()->json(['message' => 'Agence créée', 'agence' => $agency->refresh()], 201);
     }
 
-    // Créer une agence et son administrateur (SaaS Registration)
     public function registerFull(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -129,7 +140,8 @@ class AgenceController extends Controller
                     'email' => $request->agence_email,
                     'telephone' => $request->agence_telephone,
                     'adresse' => $request->agence_adresse,
-                    'plan_enum' => $request->plan_enum ?? 'starter',
+                    'plan_enum' => 'starter',
+                    'IdAbonnement' => Abonnement::where('slug', 'starter')->value('IdAbonnement'),
                     'statut_enum' => 'actif',
                 ]);
 
@@ -162,48 +174,12 @@ class AgenceController extends Controller
     // Modifier une agence (super_admin uniquement)
     public function update(Request $request, $id)
     {
-        try {
-            $agence = Agence::findOrFail($id);
+        $agency = Agence::findOrFail($id);
+        DB::transaction(fn () => $agency->applyPlan($this->agencyData($request, $agency)));
 
-            $validator = Validator::make($request->all(), [
-                'nom' => 'sometimes|string|max:100',
-                'slug' => 'sometimes|string|max:100|unique:agences,slug,' . $id . ',Idagence',
-                'email' => 'sometimes|email|unique:agences,email,' . $id . ',Idagence',
-                'telephone' => 'sometimes|string|max:20',
-                'adresse' => 'nullable|string',
-                'logo_url' => 'nullable|string',
-                'plan_enum' => 'nullable|in:starter,business,enterprise',
-                'statut_enum' => 'nullable|in:actif,suspendu,ferme',
-                'ExpirationDate' => 'nullable|date',
-                'IdAbonnement' => 'nullable|exists:abonnements,IdAbonnement',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            $agence->update($request->only([
-                'nom', 'slug', 'email', 'telephone', 'adresse', 
-                'logo_url', 'plan_enum', 'statut_enum', 'ExpirationDate', 
-                'IdAbonnement'
-            ]));
-
-            return response()->json([
-                'message' => 'Agence mise à jour avec succès',
-                'agence' => $agence
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+        return response()->json(['message' => 'Agence modifiée', 'agence' => $agency]);
     }
 
-    // Obtenir les informations de l'agence de l'utilisateur connecte
     public function getCurrentAgency(Request $request)
     {
         try {
@@ -304,49 +280,28 @@ class AgenceController extends Controller
      */
     public function updatePlan(Request $request, $id)
     {
-        try {
-            $agence = Agence::findOrFail($id);
+        $request->validate(['plan_enum' => 'required|in:starter,business,enterprise']);
+        $agency = Agence::findOrFail($id);
+        DB::transaction(fn () => $agency->applyPlan(array_intersect_key($this->agencyData($request, $agency),
+            array_flip(['plan_enum', 'ExpirationDate', 'IdAbonnement']))));
 
-            $validator = Validator::make($request->all(), [
-                'plan_enum' => 'required|in:starter,business,enterprise',
-                'ExpirationDate' => 'nullable|date',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            $agence->update([
-                'plan_enum' => $request->plan_enum,
-                'ExpirationDate' => $request->ExpirationDate,
-            ]);
-
-            return response()->json([
-                'message' => 'Plan mis à jour avec succès',
-                'agence' => $agence
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        return response()->json(['message' => 'Formule modifiée', 'agence' => $agency]);
     }
 
     public function destroy($id)
     {
-        try {
-            $agence = Agence::findOrFail($id);
-            $agence->delete();
+        return DB::transaction(function () use ($id) {
+            $agency = Agence::lockForUpdate()->findOrFail($id);
+            // Ces relations ont notamment des suppressions en cascade.
+            foreach (['users', 'succursales', 'itineraries', 'passagers', 'transactions_finances',
+                'vehicules', 'chauffeurs', 'courses', 'clients', 'colis', 'depenses', 'notifications'] as $table) {
+                if (DB::table($table)->where('Idagence', $id)->exists()) {
+                    return response()->json(['message' => 'Cette agence contient des données liées. Fermez-la pour conserver son historique.'], 409);
+                }
+            }
+            $agency->delete();
 
-            return response()->json([
-                'message' => 'Agence supprimée avec succès'
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage(),
-                'line' => $e->getLine(),
-                'file' => $e->getFile()
-            ], 500);
-        }
+            return response()->json(['message' => 'Agence supprimée']);
+        });
     }
 }

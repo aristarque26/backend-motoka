@@ -40,6 +40,12 @@ class User extends Authenticatable
         'est_actif' => 'boolean',
     ];
 
+    public function agencyIsInactive(): bool
+    {
+        return $this->role_enum !== 'superAdmin' && $this->Idagence !== null
+            && !$this->agence()->where('statut_enum', 'actif')->exists();
+    }
+
     // Relations MOTOKA
     public function agence()
     {

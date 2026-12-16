@@ -4,31 +4,165 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\Course;
+use App\Models\Vehicule;
+use Illuminate\Support\Facades\DB;
 use App\Models\Chauffeur;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Auth;
 
 class CourseControlleur extends Controller
 {
+    private function availableVehicle(int $id, int $agency, ?int $branch): Vehicule
+    {
+        $vehicle = Vehicule::whereKey($id)->where('Idagence', $agency)->available($branch)->lockForUpdate()->first();
+        abort_unless($vehicle, 422, 'Véhicule indisponible, hors périmètre ou documents expirés.');
+        return $vehicle;
+    }
+
+    private function releaseVehicle(?int $id): void
+    {
+        if ($id) {
+            Vehicule::whereKey($id)->where('statut_enum', 'en_mission')
+                ->whereDoesntHave('courses', fn ($q) => $q->where('statut_enum', 'en_cours'))
+                ->update(['statut_enum' => 'disponible']);
+        }
+    }
+
+    private function availableDriver(int $id, int $agency, ?int $branch): Chauffeur
+    {
+        $driver = Chauffeur::whereKey($id)->where('Idagence', $agency)->lockForUpdate()->first();
+        abort_unless($driver && Chauffeur::whereKey($id)->available()->exists(), 422,
+            'Chauffeur indisponible, hors agence ou permis expiré.');
+        $assigned = $driver->utilisateur->Idsuccursale;
+        abort_if($branch && $assigned && $assigned !== $branch, 422, 'Ce chauffeur dépend d’une autre succursale.');
+
+        return $driver;
+    }
+
     public function __construct()
     {
         $this->middleware('auth:sanctum');
+        $this->middleware(function ($request, $next) {
+            $user = $request->user();
+            abort_unless(in_array($user->role_enum, ['superAdmin', 'adminAgence', 'dispatcher', 'adminSuccursale']), 403);
+            abort_if($user->role_enum !== 'superAdmin' && !$user->Idagence, 403);
+            abort_if($user->role_enum === 'adminSuccursale' && !$user->Idsuccursale, 403);
+            return $next($request);
+        });
     }
 
-    /**
-     * Liste des courses filtrées par agence
-     */
+    private function fields(Request $request, bool $create): array
+    {
+        $required = $create ? 'required' : 'sometimes|required';
+        $data = $request->validate([
+            'nomCourse' => "$required|string|max:50",
+            'type_course' => 'sometimes|in:passager,colis,mixte',
+            'Iditinerary' => 'nullable|integer|exists:itineraries,Iditinerary',
+            'departureTime' => 'nullable|date',
+            'passengers' => 'sometimes|integer|min:0',
+            'load' => 'nullable|string|max:255',
+            'poids_total' => 'nullable|numeric|min:0',
+            'AdresseDepart' => "$required|string|max:50",
+            'AdresseArrive' => "$required|string|max:50",
+            'LatitudeDepart' => "$required|numeric|between:-90,90",
+            'LongitudeDepart' => "$required|numeric|between:-180,180",
+            'LatitudeArrivee' => "$required|numeric|between:-90,90",
+            'LongitudeArrive' => "$required|numeric|between:-180,180",
+            'Distance_Km' => "$required|numeric|min:0.01",
+            'PrixEstime' => "$required|numeric|min:0|max:9999999999999.99|decimal:0,2",
+            'PrixReel' => 'sometimes|numeric|min:0|max:9999999999999.99|decimal:0,2',
+            'Idclient' => 'sometimes|integer|exists:clients,Idclient',
+            'Idchauffeur' => "$required|integer|exists:chauffeurs,Idchauffeur",
+            'Idvehicule' => 'nullable|integer|exists:vehicules,Idvehicule',
+            'Idsuccursale' => 'nullable|integer|exists:succursales,Idsuccursale',
+            'statut_enum' => $create ? 'sometimes|in:en_attente,en_cours' : 'sometimes|in:en_attente,en_cours,termine,annulee',
+            'paye_a' => 'sometimes|in:chauffeur,agence',
+        ]);
+        if (!empty($data['departureTime'])) {
+            $data['departureTime'] = \Illuminate\Support\Carbon::parse($data['departureTime'])->setTimezone(config('app.timezone'));
+        }
+        return $data;
+    }
+
+    private function checkLinks(array $data, int $agency, ?int $branch): void
+    {
+        if (isset($data['Idclient'])) {
+            abort_unless(\App\Models\Client::whereKey($data['Idclient'])->where('Idagence', $agency)->exists(), 422, 'Client hors agence.');
+        }
+        if (isset($data['Iditinerary'])) {
+            abort_unless(\App\Models\Itinerary::whereKey($data['Iditinerary'])->where('Idagence', $agency)
+                ->forBranch($branch)->exists(), 422, 'Itinéraire hors périmètre.');
+        }
+    }
+
+    public function clients(Request $request)
+    {
+        $user = $request->user();
+        $agency = $user->role_enum === 'superAdmin' ? $request->integer('Idagence') : $user->Idagence;
+        abort_unless($agency, 422, 'Agence obligatoire.');
+        return ['data' => \App\Models\Client::where('Idagence', $agency)->orderBy('nomClient')
+            ->get(['Idclient', 'nomClient', 'telephoneClient'])];
+    }
+
+    private function amounts($price, Chauffeur $driver, ?Vehicule $vehicle): array
+    {
+        $partner = $driver->type_contrat === 'adherent';
+        $private = $vehicle?->proprietaire_type === 'chauffeur';
+        $fee = $partner ? $price * (($driver->commission ?? 10) / 100) : 0;
+        $fee = round($fee + ($private ? ($vehicle->commission_fixe_course ?? 0) : 0), 2);
+        abort_if($fee < 0 || $fee > $price, 422, 'Commission incompatible avec le prix réel.');
+        $agency = ($partner || $private) ? $fee : $price;
+        return ['frais_fret' => $fee, 'montant_agence' => $agency, 'montant_chauffeur' => round($price - $agency, 2)];
+    }
+
+    private function checkCapacity(?Vehicule $vehicle, int $count, float $weight): void
+    {
+        if ($vehicle) {
+            abort_if($count > ($vehicle->CapacitePassagers ?? $vehicle->Capacite), 422, 'Capacité passagers dépassée.');
+            abort_if($vehicle->CapacitePoids > 0 && $weight > $vehicle->CapacitePoids, 422, 'Charge maximale dépassée.');
+        }
+    }
+
+    private function settle(Course $course, Request $request): void
+    {
+        $request->validate(['part_confirmee' => 'sometimes|numeric|min:0']);
+        abort_if($request->has('part_confirmee') && $request->part_confirmee != $course->montant_agence,
+            409, 'Le montant a changé. Rechargez la course.');
+        if ($course->montant_agence <= 0 || $course->transactions()->where(fn ($q) =>
+            $q->whereIn('Type_Transaction_Enum', ['course', 'colis'])
+                ->orWhere(fn ($q) => $q->where('Type_Transaction_Enum', 'autre')
+                    ->where('description', 'like', 'Frais de suivi%')))->exists()) {
+            return;
+        }
+        $payment = $request->validate(['mode_paiement' => 'sometimes|in:especes,carte_bancaire,m_pesa,orange_money,airtel_money']);
+        $course->transactions()->create([
+            'montant' => $course->montant_agence, 'devise' => 'CDF',
+            'mode_paiement_Enum' => $payment['mode_paiement'] ?? 'especes',
+            'Type_Transaction_Enum' => $course->type_course === 'colis' ? 'colis' : 'course',
+            'Date_Paiement' => now(), 'Idagence' => $course->Idagence, 'Idsuccursale' => $course->Idsuccursale,
+            'description' => 'Part agence · '.$course->nomCourse,
+        ]);
+    }
+
+    private function parcels(Request $request, Course $course): void
+    {
+        $data = $request->validate(['colis_ids' => 'required|array|min:1', 'colis_ids.*' => 'integer|distinct']);
+        $course->attachParcels($data['colis_ids']);
+    }
+
     public function index(Request $request)
     {
         try {
             $user = $request->user();
             
-            $query = Course::query()->with(['chauffeur', 'client', 'vehicule', 'itinerary', 'passagers.colis']);
+            $query = Course::query()->with(['chauffeur:Idchauffeur,nomChauffeur,telephone', 'client', 'vehicule', 'itinerary', 'passagers.colis']);
 
             // Filtrage par agence
             if ($user->role_enum !== 'superAdmin') {
                 $query->where('Idagence', $user->Idagence);
+                if ($user->role_enum === 'adminSuccursale' && !$user->Idsuccursale) {
+                    return response()->json(['message' => 'Aucune succursale affectée'], 403);
+                }
                 
                 // Restriction par succursale si l'utilisateur y est rattaché
                 if ($user->Idsuccursale) {
@@ -45,7 +179,7 @@ class CourseControlleur extends Controller
                 $query->where('Idchauffeur', $request->chauffeur_id);
             }
 
-            $courses = $query->latest('departureTime')->paginate(20);
+            $courses = $query->latest('departureTime')->latest('Idcource')->paginate(20);
 
             return response()->json([
                 'success' => true,
@@ -65,39 +199,14 @@ class CourseControlleur extends Controller
      */
     public function store(Request $request)
     {
-        try {
+        return DB::transaction(function () use ($request) {
             $user = $request->user();
 
-            $validator = Validator::make($request->all(), [
-                'nomCourse' => 'required|string|max:50',
-                'type_course' => 'nullable|in:passager,colis,mixte',
-                'Iditinerary' => 'nullable|exists:itineraries,Iditinerary',
-                'departureTime' => 'nullable|date',
-                'passengers' => 'nullable|integer',
-                'load' => 'nullable|string',
-                'poids_total' => 'nullable|numeric',
-                'AdresseDepart' => 'required|string|max:50',
-                'LatitudeDepart' => 'nullable|numeric',
-                'LongitudeDepart' => 'nullable|numeric',
-                'AdresseArrive' => 'required|string|max:50',
-                'LatitudeArrivee' => 'nullable|numeric',
-                'LongitudeArrive' => 'nullable|numeric',
-                'Distance_Km' => 'nullable|numeric',
-                'PrixEstime' => 'required|numeric',
-                'PrixReel' => 'nullable|numeric',
-                'Idclient' => 'nullable|exists:clients,Idclient',
-                'Idchauffeur' => 'required|exists:chauffeurs,Idchauffeur',
-                'Idvehicule' => 'nullable|exists:vehicules,Idvehicule',
-                'Idsuccursale' => 'nullable|exists:succursales,Idsuccursale',
-                'statut_enum' => 'nullable|in:en_attente,en_cours,termine,annulee',
-                'Idagence' => $user->role_enum === 'superAdmin' ? 'required|exists:agences,Idagence' : 'nullable'
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
+            $data = $this->fields($request, true);
+            if ($user->role_enum === 'superAdmin') {
+                $data += $request->validate(['Idagence' => 'required|integer|exists:agences,Idagence']);
             }
-
-            $data = $request->all();
+            $data += ['statut_enum' => 'en_attente', 'PrixReel' => $data['PrixEstime'], 'type_course' => 'passager'];
             
             // Forcer l'Idagence si non superAdmin
             if ($user->role_enum !== 'superAdmin') {
@@ -107,16 +216,31 @@ class CourseControlleur extends Controller
                 }
             }
 
+            if (isset($data['Idsuccursale']) && !\App\Models\Succursale::whereKey($data['Idsuccursale'])
+                ->where('Idagence', $data['Idagence'])->exists()) {
+                return response()->json(['message' => 'Succursale hors agence'], 422);
+            }
+
+            if (isset($data['Iditinerary']) && !isset($data['Idsuccursale'])) {
+                $line = \App\Models\Itinerary::where('Idagence', $data['Idagence'])->findOrFail($data['Iditinerary']);
+                $data['Idsuccursale'] = $line->Idsuccursale ?? $line->Idsuccursale_depart;
+            }
+            $chauffeur = $this->availableDriver($data['Idchauffeur'], $data['Idagence'], $data['Idsuccursale'] ?? null);
+            $this->checkLinks($data, $data['Idagence'], $data['Idsuccursale'] ?? null);
+            if (empty($data['Idclient']) && $request->hasAny(['nomClient', 'telephoneClient'])) {
+                $contact = $request->validate(['nomClient' => 'required|string|max:50', 'telephoneClient' => 'required|string|max:50']);
+                $data['Idclient'] = \App\Models\Client::firstOrCreate($contact + ['Idagence' => $data['Idagence']],
+                    ['Idutilisateur' => $user->id, 'DateInscription' => now(), 'typeClient_ENUM' => 'particulier'])->Idclient;
+            }
             if (empty($data['Idclient'])) {
                 $client = \App\Models\Client::firstOrCreate(
                     [
                         'Idutilisateur' => $user->id,
+                        'nomClient' => 'Client comptoir',
                         'Idagence' => $data['Idagence'] ?? $user->Idagence,
                     ],
                     [
-                        'nomClient' => $user->name ?? 'Client comptoir',
-                        'emailClient' => $user->email,
-                        'telephoneClient' => $user->telephone ?? 'N/A',
+                        'telephoneClient' => 'N/A',
                         'DateInscription' => now(),
                         'typeClient_ENUM' => 'particulier',
                     ]
@@ -124,86 +248,18 @@ class CourseControlleur extends Controller
                 $data['Idclient'] = $client->Idclient;
             }
 
-            $prix = $data['PrixReel'] ?? $data['PrixEstime'];
-
-            // Logique de prix basée sur le poids pour les colis
-            if (($data['type_course'] ?? 'passager') === 'colis' && isset($data['poids_total'])) {
-                // Si le prix n'est pas explicitement fourni, on peut imaginer un calcul
-                // $data['PrixReel'] = $data['poids_total'] * $prix_au_kg; 
-                // Mais l'utilisateur demande "flexible", donc on garde ce qui vient du front
-            }
-
-            // Logique financière et commissions
-            $chauffeur = \App\Models\Chauffeur::find($data['Idchauffeur']);
-            $vehicule = isset($data['Idvehicule']) ? \App\Models\Vehicule::find($data['Idvehicule']) : null;
-            
-            $commission = 0;
-            $montant_agence = 0;
-            $montant_chauffeur = 0;
-            $is_partner = false;
-
-            if ($chauffeur) {
-                if ($chauffeur->type_contrat === 'adherent') {
-                    $is_partner = true;
-                    $commissionPercent = $chauffeur->commission ?? 10;
-                    $commission = $prix * ($commissionPercent / 100);
-                }
-            }
-
-            if ($vehicule) {
-                if ($vehicule->proprietaire_type === 'chauffeur') {
-                    $is_partner = true;
-                    // Frais de suivi / commission fixe pour véhicule adhérent
-                    $fraisFixe = $vehicule->commission_fixe_course ?? 0;
-                    $commission += $fraisFixe;
-                }
-            }
-
-            $data['frais_fret'] = $commission;
-            $data['montant_agence'] = $commission;
-            $data['montant_chauffeur'] = $prix - $commission;
-
-            if (!$request->has('paye_a')) {
-                $data['paye_a'] = ($data['type_course'] ?? 'passager') === 'colis' ? 'agence' : 'chauffeur';
-            }
-
+            $vehicule = isset($data['Idvehicule']) ? $this->availableVehicle($data['Idvehicule'], $data['Idagence'], $data['Idsuccursale'] ?? null) : null;
+            $this->checkCapacity($vehicule, $data['passengers'] ?? 0, $data['poids_total'] ?? 0);
+            $data += $this->amounts($data['PrixReel'], $chauffeur, $vehicule);
+            $data['paye_a'] ??= $data['type_course'] === 'colis' ? 'agence' : 'chauffeur';
             $course = Course::create($data);
-
-            // Gestion de la caisse Agence (Caisse de l'Agence)
-            // Si c'est un partenaire (adhérent), l'agence ne touche QUE la commission/frais de suivi
-            if ($is_partner) {
-                if ($commission > 0) {
-                    \App\Models\TransactionFinance::create([
-                        'montant' => $commission,
-                        'devise' => 'CDF',
-                        'mode_paiement_Enum' => $request->mode_paiement ?? 'especes',
-                        'Type_Transaction_Enum' => 'autre', // Frais de suivi / Commission
-                        'Date_Paiement' => now(),
-                        'Idcource' => $course->Idcource,
-                        'Idagence' => $data['Idagence'],
-                        'Idsuccursale' => $data['Idsuccursale'] ?? null,
-                        'description' => "Frais de suivi / Commission Adhérent pour la course " . $course->nomCourse
-                    ]);
-                }
-                // Le reste du montant ($prix - $commission) appartient au chauffeur et n'est pas enregistré en caisse agence
-            } else {
-                // Si c'est un chauffeur AGENCÉ, TOUT l'argent va dans la caisse de l'agence
-                \App\Models\TransactionFinance::create([
-                    'montant' => $prix,
-                    'devise' => 'CDF',
-                    'mode_paiement_Enum' => $request->mode_paiement ?? 'especes',
-                    'Type_Transaction_Enum' => ($data['type_course'] ?? 'passager') === 'colis' ? 'colis' : 'course',
-                    'Date_Paiement' => now(),
-                    'Idcource' => $course->Idcource,
-                    'Idagence' => $data['Idagence'],
-                    'Idsuccursale' => $data['Idsuccursale'] ?? null,
-                    'description' => "Paiement total course Agence " . $course->nomCourse
-                ]);
+            if ($course->statut_enum === 'en_cours') {
+                $vehicule?->update(['statut_enum' => 'en_mission']);
+                $chauffeur->update(['statut_Enum' => 'en_course']);
             }
 
-            // Attacher les colis si présents
-            if ($request->has('colis_ids')) {
-                $course->colis()->attach($request->colis_ids, ['date_transport' => now()]);
+            if ($request->filled('colis_ids')) {
+                $this->parcels($request, $course);
             }
 
             return response()->json([
@@ -211,13 +267,7 @@ class CourseControlleur extends Controller
                 'message' => 'Course créée avec succès',
                 'data' => $course
             ], 201);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'error' => $e->getMessage()
-            ], 500);
-        }
+        });
     }
 
     /**
@@ -227,13 +277,15 @@ class CourseControlleur extends Controller
     {
         try {
             $user = \Illuminate\Support\Facades\Auth::user();
-            $course = Course::with(['chauffeur', 'client', 'vehicule', 'colis', 'passagers.colis', 'itinerary'])->findOrFail($id);
+            $course = Course::with(['chauffeur:Idchauffeur,nomChauffeur,telephone', 'client', 'vehicule', 'colis', 'transactions', 'passagers.colis', 'itinerary'])->findOrFail($id);
 
             // Vérification des droits d'accès
-            if ($user->role_enum !== 'superAdmin' && $course->Idagence !== $user->Idagence) {
+            if ($user->role_enum !== 'superAdmin' && ($course->Idagence !== $user->Idagence
+                || ($user->Idsuccursale && $course->Idsuccursale !== $user->Idsuccursale))) {
                 return response()->json(['message' => 'Accès non autorisé'], 403);
             }
 
+            $course->capacite_sieges = $course->seatLimit();
             return response()->json([
                 'success' => true,
                 'data' => $course
@@ -249,66 +301,125 @@ class CourseControlleur extends Controller
      */
     public function update(Request $request, $id)
     {
-        try {
+        return DB::transaction(function () use ($request, $id) {
             $user = Auth::user();
-            $course = Course::findOrFail($id);
+            $course = Course::lockForUpdate()->findOrFail($id);
 
             // Vérification des droits d'accès
-            if ($user->role_enum !== 'superAdmin' && $course->Idagence !== $user->Idagence) {
+            if ($user->role_enum !== 'superAdmin' && ($course->Idagence !== $user->Idagence
+                || ($user->Idsuccursale && $course->Idsuccursale !== $user->Idsuccursale))) {
                 return response()->json(['message' => 'Accès non autorisé'], 403);
             }
 
-            $validator = Validator::make($request->all(), [
-                'nomCourse' => 'sometimes|string|max:50',
-                'type_course' => 'sometimes|in:passager,colis,mixte',
-                'poids_total' => 'sometimes|nullable|numeric',
-                'Iditinerary' => 'sometimes|nullable|exists:itineraries,Iditinerary',
-                'departureTime' => 'sometimes|nullable|date',
-                'passengers' => 'sometimes|nullable|integer',
-                'load' => 'sometimes|nullable|string',
-                'statut_enum' => 'sometimes|in:en_attente,en_cours,termine,annulee',
-                'PrixReel' => 'sometimes|numeric',
-                'Idchauffeur' => 'sometimes|exists:chauffeurs,Idchauffeur',
-                'Idvehicule' => 'sometimes|exists:vehicules,Idvehicule',
-                'Idsuccursale' => 'sometimes|nullable|exists:succursales,Idsuccursale',
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
+            abort_if(in_array($course->statut_enum, ['termine', 'annulee']), 409, 'Course clôturée.');
+            $data = $this->fields($request, false);
+            $status = $data['statut_enum'] ?? $course->statut_enum;
+            if ($request->boolean('appliquer_fret')) {
+                $items = $course->colis()->get();
+                abort_if($course->type_course !== 'colis' || $course->statut_enum !== 'en_attente' ||
+                    $items->isEmpty() || $items->contains(fn ($p) => $p->devise !== 'CDF' || $p->prix === null || !$p->reference),
+                    409, 'Le total requiert des colis en CDF sans encaissement antérieur.');
+                $total = $items->sum(fn ($p) => (int) round($p->prix * 100));
+                abort_if(!isset($data['PrixReel']) || round($data['PrixReel'] * 100) != $total,
+                    409, 'Le fret a changé. Vérifiez le total.');
+            }
+            if ($request->boolean('appliquer_billets')) {
+                $rows = $course->passagers()->whereNull('annule_le')->get();
+                abort_if($course->type_course !== 'passager' || $course->statut_enum !== 'en_attente' ||
+                    $rows->isEmpty() || $rows->contains(fn ($p) => !$p->billet || $p->devise !== 'CDF' || $p->tarif_unitaire === null),
+                    409, 'Vérifiez les billets avant de modifier le prix.');
+                $total = $rows->sum(fn ($p) => (int) round($p->tarif_unitaire * 100) * $p->nombre_sieges);
+                abort_if(!isset($data['PrixReel']) || round($data['PrixReel'] * 100) != $total,
+                    409, 'La liste des billets a changé. Vérifiez le nouveau total.');
+            }
+            abort_if(($course->statut_enum === 'en_attente' && $status === 'termine') ||
+                ($course->statut_enum === 'en_cours' && $status === 'en_attente'), 409, 'Transition impossible.');
+            if ($course->statut_enum === 'en_cours') {
+                abort_if(array_diff(array_keys($data), ['statut_enum', 'PrixReel', 'paye_a']), 409, 'Affectations verrouillées pendant la course.');
+            }
+            if ($user->Idsuccursale && $user->role_enum !== 'superAdmin') {
+                unset($data['Idsuccursale']);
+            }
+            if (isset($data['Idsuccursale']) && !\App\Models\Succursale::whereKey($data['Idsuccursale'])
+                ->where('Idagence', $course->Idagence)->exists()) {
+                return response()->json(['message' => 'Succursale hors agence'], 422);
             }
 
-            $data = $request->all();
-
-            // Recalculer si le prix ou le chauffeur change
-            if ($request->has('PrixReel') || $request->has('PrixEstime') || $request->has('Idchauffeur')) {
-                $chauffeurId = $request->Idchauffeur ?? $course->Idchauffeur;
-                $chauffeur = Chauffeur::find($chauffeurId);
-                if ($chauffeur) {
-                    $prix = $request->PrixReel ?? $request->PrixEstime ?? $course->PrixReel ?? $course->PrixEstime;
-                    if ($chauffeur->type_contrat === 'adherent') {
-                        $commissionPercent = $chauffeur->commission ?? 10;
-                        $data['frais_fret'] = $prix * ($commissionPercent / 100);
-                        $data['montant_agence'] = $data['frais_fret'];
-                        $data['montant_chauffeur'] = $prix - $data['frais_fret'];
-                    } else {
-                        $data['frais_fret'] = 0;
-                        $data['montant_agence'] = $prix;
-                        $data['montant_chauffeur'] = 0;
-                    }
+            $branch = array_key_exists('Idsuccursale', $data) ? $data['Idsuccursale'] : $course->Idsuccursale;
+            if (isset($data['Iditinerary']) && !$branch && $course->Iditinerary != $data['Iditinerary']) {
+                $line = \App\Models\Itinerary::where('Idagence', $course->Idagence)->findOrFail($data['Iditinerary']);
+                $branch = $data['Idsuccursale'] = $line->Idsuccursale ?? $line->Idsuccursale_depart;
+            }
+            if ($status !== 'annulee') {
+                $this->checkLinks($data + $course->getAttributes(), $course->Idagence, $branch);
+            }
+            $previous = $course->Idchauffeur;
+            $driverId = (int) ($data['Idchauffeur'] ?? $previous);
+            $wasActive = $course->statut_enum === 'en_cours';
+            $active = ($data['statut_enum'] ?? $course->statut_enum) === 'en_cours';
+            if ($driverId !== $previous || ($active && !$wasActive) || $branch != $course->Idsuccursale) {
+                $next = $this->availableDriver($driverId, $course->Idagence, $branch);
+                if ($active) {
+                    $next->update(['statut_Enum' => 'en_course']);
                 }
             }
-
-            $course->update($data);
+            $oldVehicle = $course->Idvehicule;
+            $vehicleId = (int) (array_key_exists('Idvehicule', $data) ? $data['Idvehicule'] : $oldVehicle);
+            $changed = $vehicleId !== (int) $oldVehicle;
+            abort_if($wasActive && $branch != $course->Idsuccursale, 409, 'Course en cours.');
+            if ($vehicleId && ($changed || ($active && !$wasActive) || $branch != $course->Idsuccursale)) {
+                $vehicle = $this->availableVehicle($vehicleId, $course->Idagence, $branch);
+                if ($active) {
+                    $vehicle->update(['statut_enum' => 'en_mission']);
+                }
+            }
+            if ($status !== 'annulee') {
+                $selected = $vehicleId ? ($vehicle ?? Vehicule::findOrFail($vehicleId)) : null;
+                $bookings = $course->passagers()->whereNull('annule_le');
+                $reserved = (int) (clone $bookings)->sum('nombre_sieges');
+                $limit = $selected?->CapacitePassagers ?? $selected?->Capacite ?? $data['passengers'] ?? $course->passengers;
+                abort_if($reserved && (($data['type_course'] ?? $course->type_course) === 'colis' || $reserved > $limit),
+                    409, 'Des places sont déjà réservées pour cette course.');
+                abort_if($active && !$wasActive && $bookings->whereNull('billet')->whereNotNull('tarif_unitaire')->exists(),
+                    409, 'Émettez ou annulez les réservations en attente avant le départ.');
+                $this->checkCapacity($selected, $data['passengers'] ?? $course->passengers ?? 0,
+                    max($data['poids_total'] ?? $course->poids_total ?? 0, $course->colis()->sum('Poids')));
+                abort_if($branch != $course->Idsuccursale && $course->colis()->exists(), 409, 'Des colis sont déjà affectés.');
+                if ($changed || $driverId !== $previous || (isset($data['PrixReel']) && $data['PrixReel'] != $course->PrixReel)) {
+                    $data += $this->amounts($data['PrixReel'] ?? $course->PrixReel, $next ?? $course->chauffeur, $selected);
+                }
+            }
+            if ($active && !$wasActive) {
+                $course->colis()->where('colis.statut_enum', 'enregistre')->update(['statut_enum' => 'en_transit']);
+            }
+            if ($status === 'annulee') {
+                $course->releaseParcels();
+                $course->passagers()->whereNull('annule_le')->update(['annule_le' => now()]);
+            }
+            $course->fill($data);
+            if ($status === 'termine') {
+                $driver = Chauffeur::lockForUpdate()->findOrFail($course->Idchauffeur);
+                $course->terminee_le = now();
+                $course->commission_salarie = $driver->type_contrat === 'salarie'
+                    ? round((float) $course->montant_agence * (float) $driver->commission / 100, 2) : null;
+            }
+            $course->save();
+            if ($status === 'termine') {
+                $this->settle($course, $request);
+            }
+            if ($wasActive && (!$active || $changed)) {
+                $this->releaseVehicle($oldVehicle);
+            }
+            if ($wasActive && (!$active || $driverId !== $previous)) {
+                Chauffeur::whereKey($previous)->where('statut_Enum', 'en_course')->update(['statut_Enum' => 'dispo']);
+            }
 
             return response()->json([
                 'success' => true,
                 'message' => 'Course mise à jour',
                 'data' => $course
             ]);
-
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        });
     }
 
     /**
@@ -316,25 +427,30 @@ class CourseControlleur extends Controller
      */
     public function destroy($id)
     {
-        try {
+        return DB::transaction(function () use ($id) {
             $user = Auth::user();
-            $course = Course::findOrFail($id);
+            $course = Course::lockForUpdate()->findOrFail($id);
 
-            if ($user->role_enum !== 'superAdmin' && $course->Idagence !== $user->Idagence) {
+            if ($user->role_enum !== 'superAdmin' && ($course->Idagence !== $user->Idagence
+                || ($user->Idsuccursale && $course->Idsuccursale !== $user->Idsuccursale))) {
                 return response()->json(['message' => 'Accès non autorisé'], 403);
             }
 
+            abort_if(in_array($course->statut_enum, ['termine', 'annulee']), 409, 'Course clôturée.');
+            if ($course->statut_enum === 'en_cours') {
+                Chauffeur::whereKey($course->Idchauffeur)->where('statut_Enum', 'en_course')->update(['statut_Enum' => 'dispo']);
+            }
+            $course->passagers()->whereNull('annule_le')->update(['annule_le' => now()]);
+            $course->releaseParcels();
             $course->statut_enum = 'annulee';
             $course->save();
+            $this->releaseVehicle($course->Idvehicule);
 
             return response()->json([
                 'success' => true,
                 'message' => 'Course annulée avec succès'
             ]);
-
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        });
     }
 
     /**
@@ -342,34 +458,15 @@ class CourseControlleur extends Controller
      */
     public function attacherColis(Request $request, $id)
     {
-        try {
-            $user = Auth::user();
-            $course = Course::findOrFail($id);
-
-            if ($user->role_enum !== 'superAdmin' && $course->Idagence !== $user->Idagence) {
-                return response()->json(['message' => 'Accès non autorisé'], 403);
-            }
-
-            $validator = Validator::make($request->all(), [
-                'colis_ids' => 'required|array',
-                'colis_ids.*' => 'exists:colis,Idcolis'
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json(['errors' => $validator->errors()], 422);
-            }
-
-            // Attacher sans détacher les anciens (syncWithoutDetaching)
-            $course->colis()->syncWithoutDetaching($request->colis_ids);
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Colis associés à la course avec succès',
-                'data' => $course->load('colis')
-            ]);
-
-        } catch (\Exception $e) {
-            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
-        }
+        return DB::transaction(function () use ($request, $id) {
+            $user = $request->user();
+            $course = Course::lockForUpdate()->findOrFail($id);
+            abort_if($user->role_enum !== 'superAdmin' && ($course->Idagence !== $user->Idagence ||
+                ($user->Idsuccursale && $course->Idsuccursale !== $user->Idsuccursale)), 403);
+            abort_if(in_array($course->statut_enum, ['termine', 'annulee']), 409, 'Course clôturée.');
+            abort_unless($course->statut_enum === 'en_attente', 409, 'Course déjà partie.');
+            $this->parcels($request, $course);
+            return ['success' => true, 'data' => $course->load('colis')];
+        });
     }
 }

@@ -38,7 +38,11 @@ class SalaireChauffeur extends Model
         'revenu_course' => 'decimal:2',
     ];
 
-    // Relations
+    public function depense()
+    {
+        return $this->hasOne(Depense::class, 'IdSalaireChauffeur', 'IdSalaireChauffeur');
+    }
+
     public function chauffeur()
     {
         return $this->belongsTo(Chauffeur::class, 'Idchauffeur', 'Idchauffeur');

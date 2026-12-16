@@ -44,6 +44,15 @@ class Vehicule extends Model
         'commission_fixe_course' => 'decimal:2',
     ];
 
+    public function scopeAvailable($query, ?int $branch = null)
+    {
+        return $query->where('statut_enum', 'disponible')
+            ->whereDate('Date_Expir_Assurance', '>=', today())
+            ->whereDate('visiteTech', '>=', today())
+            ->when($branch, fn ($q) => $q->where(fn ($q) => $q->whereNull('Idsuccursale')->orWhere('Idsuccursale', $branch)))
+            ->whereDoesntHave('courses', fn ($q) => $q->where('statut_enum', 'en_cours'));
+    }
+
     // Relations
     public function agence()
     {

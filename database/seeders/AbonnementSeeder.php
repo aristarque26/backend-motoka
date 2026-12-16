@@ -12,7 +12,7 @@ class AbonnementSeeder extends Seeder
      */
     public function run(): void
     {
-        Abonnement::updateOrCreate(
+        Abonnement::firstOrCreate(
             ['slug' => 'starter'],
             [
                 'nomAgence' => 'Starter',
@@ -26,7 +26,7 @@ class AbonnementSeeder extends Seeder
             ]
         );
 
-        Abonnement::updateOrCreate(
+        Abonnement::firstOrCreate(
             ['slug' => 'business'],
             [
                 'nomAgence' => 'Business',
@@ -40,7 +40,7 @@ class AbonnementSeeder extends Seeder
             ]
         );
 
-        Abonnement::updateOrCreate(
+        Abonnement::firstOrCreate(
             ['slug' => 'enterprise'],
             [
                 'nomAgence' => 'Enterprise',

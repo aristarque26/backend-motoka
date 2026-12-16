@@ -42,7 +42,10 @@ class Course extends Model
         'Idsuccursale'
     ];
 
+    protected $hidden = ['commission_salarie'];
+
     protected $casts = [
+        'terminee_le' => 'datetime', 'commission_salarie' => 'decimal:2',
         'departureTime' => 'datetime',
         'poids_total' => 'decimal:2',
         'LatitudeDepart' => 'decimal:8',
@@ -75,6 +78,11 @@ class Course extends Model
         return $this->belongsTo(Client::class, 'Idclient', 'Idclient');
     }
 
+    public function seatLimit(): int
+    {
+        return (int) ($this->vehicule?->CapacitePassagers ?? $this->vehicule?->Capacite ?? $this->passengers ?? 0);
+    }
+
     public function passagers()
     {
         return $this->hasMany(Passager::class, 'Idcource', 'Idcource');
@@ -92,9 +100,38 @@ class Course extends Model
 
     public function colis()
     {
-        return $this->belongsToMany(Colis::class, 'course_colis', 'Idcource', 'Idcolis')
+        return $this->belongsToMany(Colis::class, 'courses_colis', 'Idcource', 'Idcolis')
                     ->withPivot('date_transport')
                     ->withTimestamps();
+    }
+
+    // Appelé dans la transaction qui verrouille la course.
+    public function attachParcels(array $ids): void
+    {
+        $items = Colis::whereIn('Idcolis', $ids)->where('Idagence', $this->Idagence)
+            ->where('Idsuccursale', $this->Idsuccursale)->lockForUpdate()->get();
+        abort_unless($items->count() === count($ids), 422, 'Colis absent ou hors périmètre.');
+        foreach ($items as $item) {
+            if ($this->colis()->whereKey($item->getKey())->exists()) {
+                continue;
+            }
+            abort_if($item->statut_enum !== 'enregistre' ||
+                $item->courses()->where('courses.statut_enum', '!=', 'annulee')->exists(), 409, 'Colis déjà affecté.');
+            abort_if($item->Idpassager && !$this->passagers()->whereKey($item->Idpassager)->whereNull('annule_le')->exists(),
+                422, 'Réservation incompatible.');
+            $this->colis()->attach($item->getKey(), ['date_transport' => now()]);
+            if ($this->statut_enum === 'en_cours') {
+                $item->update(['statut_enum' => 'en_transit']);
+            }
+        }
+        $limit = $this->vehicule?->CapacitePoids;
+        abort_if($limit > 0 && $this->colis()->sum('Poids') > $limit, 422, 'Charge maximale du véhicule dépassée.');
+    }
+
+    public function releaseParcels(): void
+    {
+        $this->colis()->whereIn('colis.statut_enum', ['enregistre', 'en_transit'])
+            ->update(['statut_enum' => 'enregistre', 'Idpassager' => null]);
     }
 
     public function transactions()

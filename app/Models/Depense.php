@@ -14,16 +14,21 @@ class Depense extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
+    protected $hidden = ['reference_saisie'];
+
     protected $fillable = [
+        'reference_saisie', 'saisi_par', 'devise', 'mode_paiement_Enum',
         'Libelle',
         'Montant',
         'typeDepense_ENUM',
         'Date_Depense',
         'justificatif_url',
+        'Idsuccursale',
         'Idagence'
     ];
 
     protected $casts = [
+        'annule_le' => 'datetime',
         'Date_Depense' => 'datetime',
         'Montant' => 'decimal:2',
     ];
@@ -32,6 +37,11 @@ class Depense extends Model
     public function agence()
     {
         return $this->belongsTo(Agence::class, 'Idagence', 'Idagence');
+    }
+
+    public function succursale()
+    {
+        return $this->belongsTo(Succursale::class, 'Idsuccursale', 'Idsuccursale');
     }
 
     public function maintenance()

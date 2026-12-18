@@ -14,7 +14,7 @@ class SalaireChauffeurController extends Controller
     private function employee(Request $request, int $id, bool $lock = false): User
     {
         $actor = $request->user();
-        abort_unless(in_array($actor->role_enum, ['adminAgence', 'superAdmin'], true), 403);
+        abort_unless(in_array($actor->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale'], true), 403);
         $query = User::where('role_enum', 'chauffeur');
         if ($actor->role_enum !== 'superAdmin') {
             abort_unless($actor->Idagence, 403);

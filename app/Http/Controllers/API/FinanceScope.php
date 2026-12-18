@@ -14,7 +14,7 @@ trait FinanceScope
     private function access(Request $request, bool $write = false): void
     {
         $actor = $request->user();
-        $roles = $write ? ['superAdmin', 'adminAgence'] : ['superAdmin', 'adminAgence', 'adminSuccursale'];
+        $roles = ['superAdmin', 'adminAgence', 'adminSuccursale'];
         abort_unless(in_array($actor->role_enum, $roles, true), 403);
         abort_if($actor->role_enum !== 'superAdmin' && !$actor->Idagence, 403);
         abort_if($actor->role_enum === 'adminSuccursale' && !$actor->Idsuccursale, 403);
@@ -78,8 +78,14 @@ trait FinanceScope
 
     private function record(Request $request, bool $expense)
     {
-        $this->access($request, true);
         $actor = $request->user();
+        $driver = $expense && $actor->role_enum === 'chauffeur';
+        if ($driver) {
+            abort_unless($actor->Idagence, 403);
+            $request->merge(['Idsuccursale' => $actor->Idsuccursale]);
+        } else {
+            $this->access($request, true);
+        }
         $root = $actor->role_enum === 'superAdmin';
         $date = $expense ? 'Date_Depense' : 'Date_Paiement';
         $data = $request->validate([
@@ -114,7 +120,11 @@ trait FinanceScope
         }
         $data['Idsuccursale'] ??= null;
         $data['saisi_par'] = $actor->id;
-        $entry = $this->scoped($request, $expense)->firstOrCreate(['reference_saisie' => $data['reference_saisie']], $data);
+        if ($driver) {
+            abort_if($data['typeDepense_ENUM'] === 'salaire', 403);
+        }
+        $query = $driver ? Depense::where('saisi_par', $actor->id) : $this->scoped($request, $expense);
+        $entry = $query->firstOrCreate(['reference_saisie' => $data['reference_saisie']], $data);
         abort_if($entry->annule_le || (clone $entry)->fill($data)->isDirty(), 409, 'Référence de saisie déjà utilisée.');
         return response()->json(['success' => true, 'data' => $entry], $entry->wasRecentlyCreated ? 201 : 200);
     }

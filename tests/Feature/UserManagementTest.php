@@ -20,6 +20,25 @@ class UserManagementTest extends TestCase
     private array $fields = ['name' => 'Anne', 'telephone' => '123456789', 'email' => 'anne@example.org',
         'password' => 'test-account', 'password_confirmation' => 'test-account'];
 
+    public function test_branch_manager_can_manage_local_staff_but_not_branch(): void
+    {
+        $this->actingAs(User::factory()->create(['role_enum'=>'adminAgence', 'est_actif'=>true, 'Idagence'=>$this->agency]), 'sanctum');
+        $input = $this->fields + ['Idsuccursale'=>$this->branch, 'responsable'=>true];
+        $id = $this->postJson('/api/admin/users/admin-succursale', $input)->assertCreated()->json('user.id');
+        $this->assertSame($id, Succursale::findOrFail($this->branch)->Idmanager);
+        $staff = ['email'=>'staff@example.org', 'telephone'=>'798456123'] + $this->fields;
+        $this->postJson('/api/admin/users/admin-succursale', $staff + $input)->assertConflict();
+        $this->actingAs(User::findOrFail($id), 'sanctum');
+        $this->postJson('/api/admin/users/admin-succursale', $staff + $input)->assertForbidden();
+        $this->postJson('/api/admin/users/dispatcher', $staff)->assertCreated()->assertJsonPath('user.Idsuccursale', $this->branch);
+        $this->putJson('/api/succursales/'.$this->branch, ['nom'=>'Autre'])->assertForbidden();
+        $this->deleteJson('/api/succursales/'.$this->branch)->assertForbidden();
+        $foreign = User::factory()->create(['role_enum'=>'dispatcher','Idagence'=>$this->agency,'est_actif'=>true]);
+        $this->getJson('/api/admin/users/'.$foreign->id)->assertNotFound();
+        $this->postJson('/api/admin/chauffeurs', ['email'=>'chauffeur@example.org','telephone'=>'111222333'] + $staff)
+            ->assertCreated()->assertJsonPath('user.Idsuccursale', $this->branch);
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

@@ -45,7 +45,7 @@ class AbonnementController extends Controller
     {
         $user = $request->user();
         abort_unless($user->role_enum === 'superAdmin' ||
-            ($user->role_enum === 'adminAgence' && (int) $user->Idagence === $id), 403);
+            (in_array($user->role_enum, ['adminAgence', 'adminSuccursale'], true) && (int) $user->Idagence === $id), 403);
 
         $agency = Agence::findOrFail($id);
         $expiry = $agency->ExpirationDate;
@@ -55,7 +55,7 @@ class AbonnementController extends Controller
             'expiration' => $expiry?->toDateString(),
             'expire' => $expiry && $expiry->lt(today()),
             'usage' => $agency->consumption(),
-            'historique' => DB::table('historique_abonnements')->where('Idagence', $id)
+            'historique' => $user->role_enum === 'adminSuccursale' ? [] : DB::table('historique_abonnements')->where('Idagence', $id)
                 ->latest('id')->limit(20)->get(['id', 'action', 'plan', 'expiration', 'tarif', 'devise', 'created_at']),
         ];
     }

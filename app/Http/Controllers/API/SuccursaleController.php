@@ -157,7 +157,7 @@ class SuccursaleController extends Controller
     {
         return DB::transaction(function () use ($request, $id) {
             $branch = $this->scope($request)->lockForUpdate()->findOrFail($id);
-            $linked = $branch->Idmanager || DB::table('itineraries')->where('Idsuccursale', $id)
+            $linked = $branch->Idmanager || DB::table('courses')->where('Idsuccursale_arrivee', $id)->exists() || DB::table('itineraries')->where('Idsuccursale', $id)
                 ->orWhere('Idsuccursale_depart', $id)->orWhere('Idsuccursale_arrivee', $id)->exists();
             foreach (['users', 'vehicules', 'courses', 'colis', 'depenses', 'transactions_finances'] as $table) {
                 $linked = $linked || DB::table($table)->where('Idsuccursale', $id)->exists();

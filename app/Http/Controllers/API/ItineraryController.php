@@ -18,9 +18,9 @@ class ItineraryController extends Controller
     private function visible(Request $request, bool $write = false)
     {
         $user = $request->user();
-        $roles = ['superAdmin', 'adminAgence'];
+        $roles = ['superAdmin', 'adminAgence', 'adminSuccursale'];
         if (!$write) {
-            $roles = [...$roles, 'dispatcher', 'adminSuccursale'];
+            $roles = [...$roles, 'dispatcher'];
         }
         abort_unless(in_array($user->role_enum, $roles, true), 403);
         $query = Itinerary::query();
@@ -28,6 +28,10 @@ class ItineraryController extends Controller
             abort_unless($user->Idagence, 403);
             abort_if($user->role_enum === 'adminSuccursale' && !$user->Idsuccursale, 403);
             $query->where('Idagence', $user->Idagence)->forBranch($user->Idsuccursale);
+        }
+        if ($write && $user->role_enum === 'adminSuccursale') {
+            $query->where(fn ($q) => $q->where('Idsuccursale', $user->Idsuccursale)
+                ->orWhere('Idsuccursale_depart', $user->Idsuccursale));
         }
         return $query;
     }
@@ -86,7 +90,7 @@ class ItineraryController extends Controller
             }
         }
         if ($user->role_enum !== 'superAdmin' && $user->Idsuccursale) {
-            $data['Idsuccursale'] = $user->Idsuccursale;
+            $data['Idsuccursale'] = $data['Idsuccursale_depart'] = $user->Idsuccursale;
         }
         if ($line && $line->courses()->exists()) {
             foreach (['Idsuccursale', 'Idsuccursale_depart', 'Idsuccursale_arrivee'] as $key) {

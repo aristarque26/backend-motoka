@@ -13,7 +13,7 @@ class StoreVehiculeRequest extends FormRequest
     public function authorize(): bool
     {
         $user = $this->user();
-        return in_array($user->role_enum, ['adminAgence', 'superAdmin']);
+        return in_array($user->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale']);
     }
 
     /**

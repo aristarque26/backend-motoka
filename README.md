@@ -1,59 +1,57 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# Motoka · API Laravel
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Motoka gère les agences de transport, leurs succursales, les trajets, les voyageurs, les colis et la caisse. Cette branche `backEvoluer` contient les évolutions issues de `backtest` jusqu’au support à deux niveaux. État du 18 décembre 2026.
 
-## About Laravel
+**Pour développer l’interface web**, commencer par le [contrat HTTP](documentation.md), puis suivre la [recette intersuccursales](documentation.md#recette). Le client de référence est [motoka-mobile-admin sur adminAgence](https://github.com/Avicenne1/motoka-mobile-admin/tree/adminAgence). Vérifier que les deux copies incluent la migration `000004_support_levels` et les écrans de support avant de comparer leurs comportements.
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+## Démarrage local
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+Prérequis du projet dans [composer.json](composer.json) et `composer.lock`. Utiliser PHP compatible avec le verrou Composer, Composer et PDO SQLite pour le parcours ci-dessous. Le manifeste demande PHP ^8.2, Laravel 12 et Sanctum 4.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+Pour une **installation neuve**, ouvrir PowerShell à la racine Laravel et préparer les fichiers locaux.
 
-## Learning Laravel
+```powershell
+composer install
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+if (!(Test-Path database/database.sqlite)) { New-Item database/database.sqlite -ItemType File }
+```
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework. You can also check out [Laravel Learn](https://laravel.com/learn), where you will be guided through building a modern Laravel application.
+Vérifier `DB_CONNECTION=sqlite` et le chemin de la base dans `.env`. Générer la clé uniquement si `APP_KEY` est vide. Une clé existante sert notamment à vérifier les codes de remise.
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+```powershell
+php artisan key:generate
+php artisan migrate
+php artisan serve --host=127.0.0.1 --port=8000
+```
 
-## Laravel Sponsors
+Ouvrir [le test public](http://127.0.0.1:8000/api/test). Pour disposer d’un compte de développement sur une base vide, examiner [SuperAdminSeeder](database/seeders/SuperAdminSeeder.php) avant de lancer `php artisan db:seed --class=SuperAdminSeeder`. Réserver les identifiants de démonstration au local. La migration des abonnements initialise déjà les formules.
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
+### Mise à niveau depuis backtest
 
-### Premium Partners
+Sauvegarder la base, conserver `.env` et `APP_KEY`, installer les dépendances puis exécuter `php artisan migrate:status` et `php artisan migrate`. Les [migrations](database/migrations) des 15, 16 et 18 décembre s’appliquent dans l’ordre du dépôt. Éviter `migrate:fresh` sur une base à conserver.
 
-- **[Vehikl](https://vehikl.com)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Redberry](https://redberry.international/laravel-development)**
-- **[Active Logic](https://activelogic.com)**
+| Évolution | Effet à vérifier après migration |
+|---|---|
+| Abonnements et maintenance | Formules reliées aux agences, historique et dépenses d’entretien |
+| Billetterie et colis | Références, places, émission, tarification, contrôle de remise |
+| Finance et paie | Journal par devise, annulations, unicité de la paie par chauffeur et mois |
+| Départs et arrivées | Branche destinataire distincte, signalements et confirmations datés |
+| Réception | Reprise des colis des courses terminées avec arrivée confirmée et destination connue |
+| Assistance | Historique, affectation, rattachement à l’agence et séparation interne / Motoka |
 
-## Contributing
+Contrôler les anciens dossiers sans destination et les courses sans commission enregistrée. Les migrations ne permettent pas de déduire un taux historique absent. La séparation du support classe les tickets avec agence en interne et ceux sans agence chez Motoka. Les anciennes affectations internes à un super administrateur sont retirées.
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+## Repères pour la maintenance
 
-## Code of Conduct
+- [Routes](routes/api.php) et [contrôleurs](app/Http/Controllers/API) pour les droits, les entrées et les transitions. [ActiveAccount](app/Http/Middleware/ActiveAccount.php) et [SubscriptionQuota](app/Http/Middleware/SubscriptionQuota.php) contrôlent aussi les accès.
+- [CourseControlleur](app/Http/Controllers/API/CourseControlleur.php) orchestre affectation, disponibilité, clôture, recette, réception et commission. [ColisController](app/Http/Controllers/API/ColisController.php) gère la remise.
+- [FinanceScope](app/Http/Controllers/API/FinanceScope.php) centralise les règles de caisse. [TicketSupportController](app/Http/Controllers/API/TicketSupportController.php) définit la visibilité des conversations.
+- [Tests fonctionnels](tests/Feature) pour les cas acceptés et refusés. La recette HTTP du dépôt mobile utilise un serveur séparé et une base temporaire.
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+```powershell
+php artisan route:list --path=api
+php artisan test
+git diff --check
+```
 
-## Security Vulnerabilities
-
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
-
-## License
-
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+Avant publication, vérifier les tests avec la configuration de test SQLite en mémoire de [phpunit.xml](phpunit.xml). Comparer l’inventaire HTTP aux routes et reporter le même contrat dans `src/documentation.md` côté mobile. Aucun secret, jeton, fichier de base ou code de retrait réel ne doit figurer dans les exemples.

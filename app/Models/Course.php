@@ -39,12 +39,24 @@ class Course extends Model
         'Idchauffeur',
         'Idvehicule',
         'Idagence',
-        'Idsuccursale'
+        'Idsuccursale', 'Idsuccursale_arrivee',
     ];
+
+    public function origine()
+    {
+        return $this->belongsTo(Succursale::class, 'Idsuccursale', 'Idsuccursale');
+    }
+
+    public function destination()
+    {
+        return $this->belongsTo(Succursale::class, 'Idsuccursale_arrivee', 'Idsuccursale');
+    }
 
     protected $hidden = ['commission_salarie'];
 
     protected $casts = [
+        'depart_signale_le' => 'datetime', 'arrivee_signale_le' => 'datetime',
+        'depart_confirme_le' => 'datetime', 'arrivee_confirme_le' => 'datetime',
         'terminee_le' => 'datetime', 'commission_salarie' => 'decimal:2',
         'departureTime' => 'datetime',
         'poids_total' => 'decimal:2',

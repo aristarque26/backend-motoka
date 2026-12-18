@@ -20,10 +20,7 @@ class VehiculeController extends Controller
     private function fleet(Request $request, bool $options = false)
     {
         $actor = $request->user();
-        $roles = ['superAdmin', 'adminAgence', 'dispatcher'];
-        if ($options) {
-            $roles[] = 'adminSuccursale';
-        }
+        $roles = ['superAdmin', 'adminAgence', 'dispatcher', 'adminSuccursale'];
         abort_unless(in_array($actor->role_enum, $roles), 403);
         $query = Vehicule::query();
         if ($actor->role_enum !== 'superAdmin') {
@@ -39,7 +36,7 @@ class VehiculeController extends Controller
 
     private function checkAccess(Request $request, Vehicule $vehicule, bool $write = false): void
     {
-        abort_if($write && !in_array($request->user()->role_enum, ['adminAgence', 'superAdmin']), 403);
+        abort_if($write && !in_array($request->user()->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale']), 403);
         abort_unless($this->fleet($request)->whereKey($vehicule->getKey())->exists(), 403);
     }
 
@@ -72,7 +69,9 @@ class VehiculeController extends Controller
         }
         if (($data['proprietaire_type'] ?? $vehicle?->proprietaire_type) === 'chauffeur') {
             $owner = array_key_exists('Idchauffeur', $data) ? $data['Idchauffeur'] : $vehicle?->Idchauffeur;
-            abort_unless($owner && \App\Models\Chauffeur::whereKey($owner)->where('Idagence', $agency)->exists(),
+            abort_unless($owner && \App\Models\Chauffeur::whereKey($owner)->where('Idagence', $agency)
+                ->when($user->role_enum === 'adminSuccursale', fn ($q) => $q->whereHas('utilisateur',
+                    fn ($u) => $u->where('Idsuccursale', $user->Idsuccursale)))->exists(),
                 422, 'Sélectionnez un propriétaire de cette agence.');
         } else {
             $data['Idchauffeur'] = null;

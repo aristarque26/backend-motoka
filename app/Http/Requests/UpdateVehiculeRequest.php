@@ -18,7 +18,7 @@ class UpdateVehiculeRequest extends FormRequest
         // Let's check the current controller to see how it's handled. 
         // In the current controller, it's public function update(Request $request, $id).
         
-        return in_array($user->role_enum, ['adminAgence', 'superAdmin']);
+        return in_array($user->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale']);
     }
 
     /**

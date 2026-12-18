@@ -13,7 +13,8 @@ class SubscriptionQuota
     public function handle(Request $request, Closure $next, string $resource)
     {
         $user = $request->user();
-        abort_unless(in_array($user->role_enum, ['superAdmin', 'adminAgence'], true), 403);
+        abort_unless(in_array($user->role_enum, ['superAdmin', 'adminAgence'], true)
+            || ($user->role_enum === 'adminSuccursale' && in_array($resource, ['utilisateurs', 'vehicules'], true)), 403);
         $id = $user->role_enum === 'superAdmin' ? $request->input('Idagence') : $user->Idagence;
         abort_unless(is_numeric($id), 422, 'Agence requise.');
 

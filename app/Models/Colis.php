@@ -39,6 +39,7 @@ class Colis extends Model
     ];
 
     protected $casts = [
+        'recu_le' => 'datetime',
         'Otp_genere' => 'datetime',
         'tarif_kg' => 'decimal:2',
         'Poids' => 'decimal:2',

@@ -17,7 +17,7 @@ class UserController extends Controller
 {
     public function __construct()
     {
-        $this->middleware('role:superAdmin,adminAgence')->except('changePassword');
+        $this->middleware('role:superAdmin,adminAgence,adminSuccursale')->except('changePassword');
     }
 
     private function accounts(Request $request): Builder
@@ -26,6 +26,9 @@ class UserController extends Controller
         $query = User::query();
         if ($actor->role_enum !== 'superAdmin') {
             abort_unless($actor->Idagence, 403);
+            if ($actor->role_enum === 'adminSuccursale') {
+                $query->where('Idsuccursale', $actor->Idsuccursale)->whereNotIn('role_enum', ['adminAgence', 'adminSuccursale']);
+            }
             $query->where('Idagence', $actor->Idagence)->where('role_enum', '!=', 'superAdmin');
         }
 
@@ -123,6 +126,10 @@ class UserController extends Controller
         abort_if($actor->role_enum !== 'superAdmin' && $agency !== $actor->Idagence, 403, 'Agence non autorisée.');
         abort_unless($agency, 422, 'Agence requise.');
         $branch = array_key_exists('Idsuccursale', $data) ? $data['Idsuccursale'] : $target?->Idsuccursale;
+        if ($actor->role_enum === 'adminSuccursale') {
+            abort_if($role === 'adminSuccursale' || ($branch && $branch != $actor->Idsuccursale), 403);
+            $branch = $actor->Idsuccursale;
+        }
         abort_if($role === 'adminSuccursale' && !$branch, 422, 'Sélectionnez une succursale.');
         abort_if($role === 'adminAgence' && $branch, 422, 'Un administrateur d’agence couvre toute son agence.');
         if ($branch) {
@@ -142,8 +149,16 @@ class UserController extends Controller
     private function createAccount(Request $request, string $role)
     {
         $data = $this->fields($request);
-        $user = User::create(array_merge($data, $this->assignment($request, $data, $role),
-            ['photo' => 'default-avatar.png', 'est_actif' => true]));
+        $user = DB::transaction(function () use ($request, $data, $role) {
+            $user = User::create(array_merge($data, $this->assignment($request, $data, $role),
+                ['photo' => 'default-avatar.png', 'est_actif' => true]));
+            if ($role === 'adminSuccursale' && $request->boolean('responsable')) {
+                $branch = Succursale::lockForUpdate()->findOrFail($user->Idsuccursale);
+                abort_if($branch->Idmanager, 409, 'Cette succursale a déjà un responsable.');
+                $branch->update(['Idmanager' => $user->id]);
+            }
+            return $user;
+        });
 
         return response()->json(['message' => 'Compte créé', 'user' => $user], 201);
     }

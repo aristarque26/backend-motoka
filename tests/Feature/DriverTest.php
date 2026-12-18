@@ -11,6 +11,7 @@ class DriverTest extends TestCase
 {
     use RefreshDatabase;
 
+    private array $stops;
     private User $admin;
     private User $driver;
     private array $permit = ['numeroPermis' => 'ABC123', 'DateValidite' => '2099-12-31'];
@@ -26,6 +27,10 @@ class DriverTest extends TestCase
             'telephone' => '987654321', 'password' => 'test123', 'password_confirmation' => 'test123'])
             ->assertCreated()->assertJsonMissingPath('temp_password')->json('user.id');
         $this->driver = User::findOrFail($id);
+        foreach (['Idsuccursale', 'Idsuccursale_arrivee'] as $key) {
+            $this->stops[$key] = \App\Models\Succursale::create(['Idagence' => $agency->getKey(), 'nom' => $key,
+                'adresse' => 'Rue', 'ville' => 'Ville', 'telephone' => '123456789'])->getKey();
+        }
     }
 
     public function test_admin_profile_and_history(): void
@@ -156,10 +161,10 @@ class DriverTest extends TestCase
             'Idchauffeur' => $this->driver->fresh()->chauffeur->Idchauffeur, 'Idvehicule' => $vehicle,
             'PrixEstime' => 3000, 'LatitudeDepart' => 1, 'LongitudeDepart' => 2, 'LatitudeArrivee' => 3,
             'LongitudeArrive' => 4, 'Distance_Km' => 25, 'type_course' => 'mixte'];
-        $course = $this->postJson('/api/courses', $trip)->assertCreated()->json('data.Idcource');
+        $course = $this->postJson('/api/courses', $this->stops + $trip)->assertCreated()->json('data.Idcource');
         $url = "/api/courses/$course";
         $base = '/api/colis';
-        $input = ['nomExpediteur' => 'Alice', 'TelephoneExpedit' => '123456', 'nomDestinateur' => 'Bob',
+        $input = ['Idsuccursale' => $this->stops['Idsuccursale'], 'nomExpediteur' => 'Alice', 'TelephoneExpedit' => '123456', 'nomDestinateur' => 'Bob',
             'Poids' => 2.5, 'methode_calcul_prix' => 'poids', 'tarif_kg' => 200, 'reference' => 'parcel-a'];
         $first = $this->postJson($base, $input)->assertCreated()->assertJsonPath('data.prix', '500.00')
             ->assertJsonMissingPath('data.Otp_valide');
@@ -174,7 +179,7 @@ class DriverTest extends TestCase
         $this->getJson($base)->assertJsonPath('data.total', 0);
         $this->getJson("$base?pour_course=$course")->assertForbidden();
         $this->actingAs($this->admin, 'sanctum');
-        $cancelled = $this->postJson('/api/courses', ['type_course' => 'colis'] + $trip)->assertCreated()->json('data.Idcource');
+        $cancelled = $this->postJson('/api/courses', $this->stops + ['type_course' => 'colis'] + $trip)->assertCreated()->json('data.Idcource');
         $this->postJson("/api/courses/$cancelled/colis", ['colis_ids' => [$id]])->assertOk();
         $this->putJson("/api/courses/$cancelled", ['appliquer_fret' => true, 'PrixReel' => 400])->assertConflict();
         $this->putJson("/api/courses/$cancelled", ['appliquer_fret' => true, 'PrixReel' => 500])->assertOk()
@@ -198,6 +203,12 @@ class DriverTest extends TestCase
         $this->getJson($uri)->assertJsonPath('data.statut_enum', 'en_transit')->assertJsonMissingPath('data.Otp_valide');
         $this->putJson($uri, ['statut_enum' => 'recupere'])->assertConflict();
         $this->putJson($url, ['statut_enum' => 'termine'])->assertOk();
+        $this->putJson($uri, ['statut_enum'=>'livre','otp_saisi'=>$first->json('otp')])->assertForbidden();
+        $this->actingAs(User::factory()->create(['role_enum'=>'adminSuccursale','Idagence'=>$this->admin->Idagence,
+            'Idsuccursale'=>$this->stops['Idsuccursale_arrivee'],'est_actif'=>true]), 'sanctum');
+        $this->getJson('/api/colis?statut=recu')->assertJsonPath('data.total', 2);
+        $this->getJson('/api/colis?statut=enregistre')->assertJsonPath('data.total', 0);
+        $this->getJson('/api/colis?statut=en_transit')->assertJsonPath('data.total', 0);
         for ($attempt = 0; $attempt < 5; $attempt++) {
             $this->putJson($uri, ['statut_enum' => 'livre', 'otp_saisi' => '000000'])->assertUnprocessable();
         }
@@ -209,6 +220,61 @@ class DriverTest extends TestCase
         $this->assertDatabaseCount('transactions_finances', 1);
     }
 
+    public function test_driver_and_two_branch_confirmations(): void
+    {
+        $id = $this->putJson('/api/admin/chauffeurs/'.$this->driver->id, $this->permit + ['commission'=>10])
+            ->assertOk()->json('user.chauffeur.Idchauffeur');
+        $trip = ['nomCourse'=>'Trajet','AdresseDepart'=>'A','AdresseArrive'=>'B','Idchauffeur'=>$id,
+            'PrixEstime'=>2000,'LatitudeDepart'=>1,'LongitudeDepart'=>2,'LatitudeArrivee'=>3,'LongitudeArrive'=>4,'Distance_Km'=>25];
+        $this->postJson('/api/courses', $trip)->assertUnprocessable();
+        $this->postJson('/api/courses/clients', ['nomClient'=>'Marie', 'telephoneClient'=>'12345'])->assertOk();
+        [$from, $to] = array_map(fn ($branch) => User::factory()->create(['role_enum'=>'adminSuccursale',
+            'Idagence'=>$this->admin->Idagence,'Idsuccursale'=>$branch,'est_actif'=>true]), array_values($this->stops));
+        $this->actingAs($from, 'sanctum');
+        $course = $this->postJson('/api/courses', $trip + ['Idsuccursale_arrivee'=>$to->Idsuccursale])
+            ->assertCreated()->assertJsonPath('data.Idsuccursale', $from->Idsuccursale)->json('data.Idcource');
+        $url = "/api/courses/$course";
+        $other = User::factory()->create(['role_enum'=>'chauffeur', 'Idagence'=>$this->admin->Idagence, 'est_actif'=>true]);
+        $this->actingAs($other, 'sanctum');
+        $this->getJson('/api/courses')->assertJsonPath('data.total', 0);
+        $this->getJson($url)->assertForbidden();
+        $this->postJson("$url/signaler", ['etape'=>'depart'])->assertNotFound();
+        $this->actingAs($this->driver, 'sanctum');
+        $this->getJson('/api/courses')->assertJsonPath('data.total', 1);
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.transactions');
+        $this->putJson($url, ['statut_enum'=>'en_cours'])->assertForbidden();
+        $this->postJson("$url/signaler", ['etape'=>'arrivee'])->assertConflict();
+        $this->postJson("$url/signaler", ['etape'=>'depart'])->assertOk();
+        $this->postJson("$url/signaler", ['etape'=>'depart'])->assertConflict();
+        $this->actingAs($to, 'sanctum');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.statut_enum', 'en_attente');
+        $this->putJson($url, ['statut_enum'=>'en_cours'])->assertForbidden();
+        $this->actingAs($from, 'sanctum');
+        $this->putJson($url, ['statut_enum'=>'en_cours'])->assertOk();
+        $this->actingAs($this->driver, 'sanctum');
+        $this->postJson("$url/signaler", ['etape'=>'arrivee'])->assertOk();
+        $this->actingAs($from, 'sanctum');
+        $this->putJson($url, ['statut_enum'=>'termine'])->assertForbidden();
+        $this->actingAs($to, 'sanctum');
+        $this->putJson($url, ['statut_enum'=>'termine'])->assertOk()->assertJsonPath('data.arrivee_confirme_par', $to->id);
+        $this->assertDatabaseHas('chauffeurs', ['Idchauffeur'=>$id,'NbreCourse'=>1,'revenu'=>200]);
+        $this->actingAs($this->admin, 'sanctum');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.depart_confirme_par', $from->id)
+            ->assertJsonPath('data.arrivee_confirme_par', $to->id)
+            ->assertJsonPath('data.depart_signale_le', fn ($value) => is_string($value))
+            ->assertJsonPath('data.arrivee_signale_le', fn ($value) => is_string($value));
+        $this->getJson('/api/admin/chauffeurs/'.$this->driver->id)->assertOk()
+            ->assertJsonPath('chauffeur.NbreCourse', 1)->assertJsonPath('chauffeur.revenu', '200.00');
+        $this->actingAs($from, 'sanctum');
+        $second = $this->postJson('/api/courses', $trip + ['Idsuccursale_arrivee'=>$to->Idsuccursale])
+            ->assertCreated()->json('data.Idcource');
+        $this->putJson("/api/courses/$second", ['statut_enum'=>'en_cours'])->assertOk()
+            ->assertJsonPath('data.depart_confirme_par', $from->id);
+        $this->actingAs($to, 'sanctum');
+        $this->putJson("/api/courses/$second", ['statut_enum'=>'termine'])->assertOk()
+            ->assertJsonPath('data.arrivee_confirme_par', $to->id);
+    }
+
     public function test_monthly_payroll(): void
     {
         $uri = '/api/admin/chauffeurs/'.$this->driver->id;
@@ -217,7 +283,7 @@ class DriverTest extends TestCase
         $trip = ['nomCourse'=>'Trajet','AdresseDepart'=>'A','AdresseArrive'=>'B','Idchauffeur'=>$driver->Idchauffeur,
             'PrixEstime'=>2000,'LatitudeDepart'=>1,'LongitudeDepart'=>2,'LatitudeArrivee'=>3,'LongitudeArrive'=>4,
             'Distance_Km'=>25,'statut_enum'=>'en_cours'];
-        $id = $this->postJson('/api/courses', $trip)->assertCreated()->json('data.Idcource');
+        $id = $this->postJson('/api/courses', $this->stops + $trip)->assertCreated()->json('data.Idcource');
         $this->putJson("/api/courses/$id", ['statut_enum'=>'termine'])->assertOk();
         $driver->update(['commission'=>20]);
         $now = now('Africa/Lubumbashi');
@@ -247,7 +313,7 @@ class DriverTest extends TestCase
             'Idchauffeur' => $this->driver->fresh()->chauffeur->Idchauffeur, 'Idvehicule' => $this->vehicle(),
             'PrixEstime' => 3000, 'LatitudeDepart' => 1, 'LongitudeDepart' => 2, 'LatitudeArrivee' => 3,
             'LongitudeArrive' => 4, 'Distance_Km' => 25];
-        $course = $this->postJson('/api/courses', $trip)->assertCreated()->json('data.Idcource');
+        $course = $this->postJson('/api/courses', $this->stops + $trip)->assertCreated()->json('data.Idcource');
         $url = "/api/courses/$course";
         $base = '/api/passagers';
         $input = ['nomPassager' => 'Test', 'nombre_sieges' => 3, 'tarif_unitaire' => 1000,
@@ -297,14 +363,13 @@ class DriverTest extends TestCase
             'LatitudeDepart' => -11.66452, 'LongitudeDepart' => 27.48, 'LatitudeArrivee' => -11.64,
             'LongitudeArrive' => 27.47, 'Distance_Km' => 5.7, 'nomClient' => 'Client test',
             'telephoneClient' => '12345678', 'passengers' => 3, 'departureTime' => '2026-12-16T10:00:00Z'];
-        $this->postJson('/api/courses', ['LatitudeDepart' => 91] + $data)->assertUnprocessable();
-        $this->postJson('/api/courses', ['passengers' => 5] + $data)->assertUnprocessable();
-        $branch = \App\Models\Succursale::create(['Idagence' => $this->admin->Idagence, 'nom' => 'Centre',
-            'adresse' => 'Rue', 'ville' => 'Ville', 'telephone' => '123456789']);
+        $this->postJson('/api/courses', $this->stops + ['LatitudeDepart' => 91] + $data)->assertUnprocessable();
+        $this->postJson('/api/courses', $this->stops + ['passengers' => 5] + $data)->assertUnprocessable();
+        $branch = \App\Models\Succursale::findOrFail($this->stops['Idsuccursale']);
         $line = $this->postJson('/api/itineraries', ['nom' => 'Ligne', 'adresse_depart' => 'A', 'adresse_arrivee' => 'B',
             'Idsuccursale_depart' => $branch->getKey()])->assertCreated()->json('data.Iditinerary');
         $data['Iditinerary'] = $line;
-        $created = $this->postJson('/api/courses', $data)->assertCreated()->assertJsonPath('data.montant_agence', '2000.00');
+        $created = $this->postJson('/api/courses', $this->stops + $data)->assertCreated()->assertJsonPath('data.montant_agence', '2000.00');
         $created->assertJsonPath('data.Idsuccursale', $branch->getKey());
         $this->deleteJson("/api/itineraries/$line")->assertConflict();
         $this->putJson("/api/itineraries/$line", ['Idsuccursale_depart' => null])->assertConflict();
@@ -322,7 +387,7 @@ class DriverTest extends TestCase
         $driver->update(['type_contrat' => 'adherent', 'commission' => 10]);
         \App\Models\Vehicule::findOrFail($vehicle)->update(['proprietaire_type' => 'chauffeur',
             'Idchauffeur' => $driver->Idchauffeur, 'commission_fixe_course' => 50]);
-        $second = $this->postJson('/api/courses', $data)->assertCreated()->assertJsonPath('data.frais_fret', '250.00');
+        $second = $this->postJson('/api/courses', $this->stops + $data)->assertCreated()->assertJsonPath('data.frais_fret', '250.00');
         $url = '/api/courses/'.$second->json('data.Idcource');
         $this->putJson($url, ['PrixReel' => 40])->assertUnprocessable();
         $this->putJson($url, ['PrixReel' => 3000, 'montant_agence' => 1])->assertOk()
@@ -347,10 +412,10 @@ class DriverTest extends TestCase
         $data = ['Idvehicule' => $vehicle, 'nomCourse' => 'Trajet', 'AdresseDepart' => 'A', 'AdresseArrive' => 'B', 'Idchauffeur' => $id,
             'PrixEstime' => 500, 'PrixReel' => 500, 'LatitudeDepart' => 1, 'LongitudeDepart' => 1,
             'LatitudeArrivee' => 2, 'LongitudeArrive' => 2, 'Distance_Km' => 2, 'statut_enum' => 'en_cours'];
-        $course = $this->postJson('/api/courses', $data)->assertCreated()->json('data.Idcource');
+        $course = $this->postJson('/api/courses', $this->stops + $data)->assertCreated()->json('data.Idcource');
         $this->getJson("/api/vehicules/$vehicle")->assertJsonPath('data.statut', 'en_mission');
         $this->putJson("/api/vehicules/$vehicle/liberer")->assertConflict();
-        $this->postJson('/api/courses', $data)->assertUnprocessable();
+        $this->postJson('/api/courses', $this->stops + $data)->assertUnprocessable();
         $this->getJson("$uri/courses")->assertJsonCount(1, 'data');
         $this->getJson($uri)->assertJsonPath('chauffeur.statut_Enum', 'en_course');
         $this->putJson("/api/courses/$course", ['statut_enum' => 'termine'])->assertOk();

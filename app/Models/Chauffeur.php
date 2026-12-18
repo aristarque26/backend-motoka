@@ -51,6 +51,15 @@ class Chauffeur extends Model
             ->whereDoesntHave('courses', fn ($course) => $course->where('statut_enum', 'en_cours'));
     }
 
+    public function refreshCourseTotals(): void
+    {
+        $totals = $this->courses()->where('Idagence', $this->Idagence)->where('statut_enum', 'termine')
+            ->selectRaw('COUNT(*) AS trips, SUM(COALESCE(montant_chauffeur, 0) + COALESCE(commission_salarie, 0)) AS earnings')
+            ->toBase()->first();
+        $this->NbreCourse = (int) $totals->trips;
+        $this->revenu = $totals->earnings ?? 0;
+    }
+
     // Relations
     public function utilisateur()
     {

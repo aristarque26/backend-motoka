@@ -42,6 +42,97 @@ class BranchTest extends TestCase
         $this->getJson('/api/finances/rapport?Idagence='.$this->other)->assertJsonPath('data.CDF.solde', 0.11);
     }
 
+    public function test_internal_and_platform_support_are_separate(): void
+    {
+        $admin = auth('sanctum')->user();
+        $branch = Succursale::create($this->fields + ['Idagence'=>$this->agency])->getKey();
+        $local = ['Idagence'=>$this->agency,'Idsuccursale'=>$branch,'est_actif'=>true];
+        $driver = User::factory()->create(['role_enum'=>'chauffeur'] + $local);
+        $manager = User::factory()->create(['role_enum'=>'adminSuccursale'] + $local);
+        $root = User::factory()->create(['role_enum'=>'superAdmin','est_actif'=>true]);
+        $other = User::factory()->create(['role_enum'=>'adminAgence','est_actif'=>true,'Idagence'=>$this->other]);
+        $input = ['sujet'=>'Erreur', 'categorie'=>'Application', 'priorite_ENUM'=>'haute', 'message'=>'Privé'];
+        $base = '/api/support';
+        $this->actingAs($driver, 'sanctum');
+        $id = $this->postJson($base, $input)->assertCreated()->json('data.IdTicketSupp');
+        $tech = ['niveau'=>'motoka','source_id'=>$id,'message'=>'Résumé'] + $input;
+        $this->postJson($base, $tech)->assertForbidden();
+        $this->actingAs($manager, 'sanctum');
+        $tid = $this->postJson($base, $tech)->assertCreated()->json('data.IdTicketSupp');
+        $this->postJson($base, $tech)->assertConflict();
+        $this->getJson("$base/$id")->assertJsonPath('data.technique.IdTicketSupp', $tid);
+        $this->actingAs($admin, 'sanctum');
+        $this->getJson("$base?niveau=motoka")->assertJsonPath('total', 1);
+        $this->postJson("$base/$tid/messages", ['message'=>'Complément'])->assertNoContent();
+        $this->patchJson("$base/$tid", ['statut_ENUM'=>'en_cours'])->assertForbidden();
+        foreach ([$driver,$other] as $actor) {
+            $this->actingAs($actor, 'sanctum');
+            $this->getJson("$base/$tid")->assertNotFound();
+            $this->getJson("$base?niveau=motoka")->assertJsonPath('total', 0);
+        }
+        $this->actingAs($root, 'sanctum');
+        $this->getJson("$base/$id")->assertNotFound();
+        $this->getJson($base)->assertJsonPath('total', 1);
+        $this->getJson("$base/$tid")->assertJsonPath('data.message','Résumé')->assertJsonMissingPath('data.source_id')
+            ->assertJsonCount(1,'data.messages')->assertJsonPath('data.peut_gerer',true);
+        $this->patchJson("$base/$tid", ['responsable_id'=>$admin->id])->assertNotFound();
+        $this->patchJson("$base/$tid", ['responsable_id'=>$root->id,'statut_ENUM'=>'en_cours'])->assertNoContent();
+        $this->patchJson("$base/$tid", ['statut_ENUM'=>'resolu','resolution'=>'Corrigé'])->assertNoContent();
+        $this->patchJson("$base/$tid", ['statut_ENUM'=>'ferme'])->assertNoContent();
+        $this->actingAs($manager, 'sanctum');
+        $this->getJson("$base/$id")->assertJsonPath('data.statut_ENUM','ouvert')->assertJsonPath('data.technique.statut_ENUM','ferme');
+    }
+
+    public function test_support_visibility_assignment_and_resolution(): void
+    {
+        $agencyAdmin = auth('sanctum')->user();
+        $branch = Succursale::create($this->fields + ['Idagence'=>$this->agency])->getKey();
+        $local = ['Idagence'=>$this->agency, 'Idsuccursale'=>$branch, 'est_actif'=>true];
+        $driver = User::factory()->create(['role_enum'=>'chauffeur'] + $local);
+        $colleague = User::factory()->create(['role_enum'=>'chauffeur'] + $local);
+        $manager = User::factory()->create(['role_enum'=>'adminSuccursale'] + $local);
+        $outside = User::factory()->create(['role_enum'=>'adminAgence', 'Idagence'=>$this->other, 'est_actif'=>true]);
+        $this->actingAs($driver, 'sanctum');
+        $ticket = $this->postJson('/api/support', [
+            'sujet'=>'Retrait', 'message'=>str_repeat('Colis ', 20), 'categorie'=>'Colis', 'priorite_ENUM'=>'haute',
+            'Idsuccursale'=>null, 'Idagence'=>$this->other, 'responsable_id'=>$outside->id, 'statut_ENUM'=>'ferme',
+        ])->assertCreated()->assertJsonPath('data.statut_ENUM', 'ouvert')
+            ->assertJsonPath('data.Idsuccursale', $branch)->json('data.IdTicketSupp');
+        $url = "/api/support/$ticket";
+        foreach ([$colleague, $outside] as $actor) {
+            $this->actingAs($actor, 'sanctum');
+            $this->getJson('/api/support?q=Retrait')->assertJsonPath('total', 0);
+            $this->getJson($url)->assertNotFound();
+            $this->postJson("$url/messages", ['message'=>'Bonjour'])->assertNotFound();
+        }
+        $this->actingAs($manager, 'sanctum');
+        $this->patchJson($url, ['responsable_id'=>$outside->id])->assertNotFound();
+        $this->patchJson($url, ['statut_ENUM'=>'ferme'])->assertConflict();
+        $this->patchJson($url, ['responsable_id'=>$manager->id, 'statut_ENUM'=>'en_cours'])->assertNoContent();
+        $this->patchJson($url, ['statut_ENUM'=>'resolu'])->assertUnprocessable();
+        $this->actingAs($agencyAdmin, 'sanctum');
+        $this->patchJson($url, ['statut_ENUM'=>'resolu', 'resolution'=>'Livraison confirmée'])->assertNoContent();
+        $this->patchJson($url, ['statut_ENUM'=>'ferme'])->assertNoContent();
+        $this->getJson($url)->assertJsonCount(4, 'data.messages')->assertJsonPath('data.responsable.id', $manager->id);
+        $this->actingAs($driver, 'sanctum');
+        $this->postJson("$url/messages", ['message'=>'Test'])->assertConflict();
+    }
+
+    public function test_driver_expense_does_not_grant_ledger_access(): void
+    {
+        $branch = Succursale::create($this->fields + ['Idagence'=>$this->agency])->getKey();
+        $driver = User::factory()->create(['role_enum'=>'chauffeur','Idagence'=>$this->agency,'Idsuccursale'=>$branch,'est_actif'=>true]);
+        $this->actingAs($driver, 'sanctum');
+        $data = ['Libelle'=>'Péage', 'Montant'=>500, 'devise'=>'CDF', 'Date_Depense'=>'2026-01-01',
+            'mode_paiement_Enum'=>'especes', 'reference_saisie'=>'peage-1', 'typeDepense_ENUM'=>'autre'];
+        $this->postJson('/api/depenses', $data)->assertCreated();
+        $this->assertDatabaseHas('depenses', ['saisi_par'=>$driver->id, 'Idsuccursale'=>$branch, 'Montant'=>500]);
+        $this->postJson('/api/depenses', ['typeDepense_ENUM'=>'salaire'] + $data)->assertForbidden();
+        $this->getJson('/api/depenses')->assertForbidden();
+        $this->getJson('/api/finances/rapport')->assertForbidden();
+        $this->postJson('/api/transactions-finances', $data)->assertForbidden();
+    }
+
     public function test_finance_ledger(): void
     {
         $income = '/api/transactions-finances';
@@ -74,7 +165,8 @@ class BranchTest extends TestCase
             'Idsuccursale' => $branch, 'est_actif' => true]), 'sanctum');
         $this->getJson($report)->assertJsonMissingPath('data.USD')->assertJsonPath('data.CDF.solde', 200.35);
         $this->getJson("$report?Idsuccursale=$other")->assertJsonMissingPath('data.CDF');
-        $this->postJson($expenses, $expense)->assertForbidden();
+        $this->postJson($expenses, ['reference_saisie' => 'local'] + $expense)->assertCreated();
+        $this->postJson($expenses, ['Idsuccursale' => $other] + $expense)->assertForbidden();
         $this->actingAs(User::factory()->create(['role_enum' => 'adminAgence', 'Idagence' => $this->other, 'est_actif' => true]), 'sanctum');
         $this->getJson("$income/$id")->assertNotFound();
         $this->postJson("$income/$id/annuler", ['motif_annulation' => 'Erreur'])->assertNotFound();

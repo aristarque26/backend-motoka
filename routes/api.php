@@ -7,6 +7,7 @@ use App\Http\Controllers\API\AuthController;
 use App\Http\Controllers\API\AgenceController;
 use App\Http\Controllers\API\UserController;
 use App\Http\Controllers\API\ChauffeurController;
+use App\Http\Controllers\API\TicketSupportController;
 use App\Http\Controllers\API\SalaireChauffeurController;
 use App\Http\Controllers\API\VehiculeController;
 use App\Http\Controllers\API\CourseControlleur;
@@ -118,6 +119,17 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
 
     // CRUD standard
     Route::apiResource('vehicules', VehiculeController::class)->middlewareFor('store', SubscriptionQuota::class.':vehicules');
+    Route::post('/courses/{id}/signaler', [CourseControlleur::class, 'signal']);
+    Route::get('/courses/succursales', [CourseControlleur::class, 'branches']);
+    Route::post('/courses/clients', [CourseControlleur::class, 'createClient']);
+    Route::prefix('support')->controller(TicketSupportController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::post('/', 'store');
+        Route::get('/{id}', 'show');
+        Route::post('/{id}/messages', 'reply');
+        Route::patch('/{id}', 'update');
+    });
+
     Route::get('/courses/clients', [CourseControlleur::class, 'clients']);
     Route::apiResource('courses', CourseControlleur::class);
     Route::post('/colis/{id}/code', [ColisController::class, 'renew']);

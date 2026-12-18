@@ -22,7 +22,8 @@ class ColisController extends Controller
             abort_if($actor->role_enum === 'adminSuccursale' && !$actor->Idsuccursale, 403);
             $query->where('Idagence', $actor->Idagence);
             if ($actor->Idsuccursale) {
-                $query->where('Idsuccursale', $actor->Idsuccursale);
+                $query->where(fn ($q) => $q->where('Idsuccursale', $actor->Idsuccursale)
+                    ->orWhere('Idsuccursale_reception', $actor->Idsuccursale));
             }
         }
         return $query;
@@ -31,14 +32,22 @@ class ColisController extends Controller
     public function index(Request $request)
     {
         $query = $this->scope($request);
-        $request->validate(['statut' => 'sometimes|in:enregistre,en_transit,livre,recupere',
+        $request->validate(['statut' => 'sometimes|in:enregistre,en_transit,recu,livre,recupere',
             'code' => 'nullable|string|max:50', 'page' => 'sometimes|integer|min:1']);
         foreach (['Idagence', 'Idsuccursale'] as $key) {
             if ($request->filled($key)) {
-                $query->where($key, $request->integer($key));
+                $column = $key === 'Idsuccursale' && $request->statut === 'recu' ? 'Idsuccursale_reception' : $key;
+                $query->where($column, $request->integer($key));
             }
         }
-        if ($request->filled('statut')) {
+        if ($request->statut === 'recu') {
+            $query->whereNotNull('recu_le')->whereIn('statut_enum', ['en_transit', 'livre']);
+            if ($request->user()->Idsuccursale && $request->user()->role_enum !== 'superAdmin') {
+                $query->where('Idsuccursale_reception', $request->user()->Idsuccursale);
+            }
+        } elseif ($request->statut === 'en_transit') {
+            $query->whereNull('recu_le')->where('statut_enum', 'en_transit');
+        } elseif ($request->filled('statut')) {
             $query->where('statut_enum', $request->statut);
         }
         if ($request->filled('code')) {
@@ -56,12 +65,12 @@ class ColisController extends Controller
         if ($request->boolean('libre')) {
             $query->where('statut_enum', 'enregistre')->whereDoesntHave('courses', fn ($q) => $q->where('courses.statut_enum', '!=', 'annulee'));
         }
-        return ['success' => true, 'data' => $query->with(['client', 'courses', 'passager'])->latest('Idcolis')->paginate(20)];
+        return ['success' => true, 'data' => $query->with(['client', 'courses.origine:Idsuccursale,nom', 'courses.destination:Idsuccursale,nom', 'passager'])->latest('Idcolis')->paginate(20)];
     }
 
     public function show(Request $request, $id)
     {
-        return ['success' => true, 'data' => $this->scope($request)->with(['client', 'courses', 'passager'])->findOrFail($id)];
+        return ['success' => true, 'data' => $this->scope($request)->with(['client', 'courses.origine:Idsuccursale,nom', 'courses.destination:Idsuccursale,nom', 'passager'])->findOrFail($id)];
     }
 
     private function digest(Colis $parcel, string $code): string
@@ -148,11 +157,26 @@ class ColisController extends Controller
         });
     }
 
+    private function checkPickup(Request $request, Colis $parcel): void
+    {
+        $actor = $request->user();
+        if ($parcel->Idsuccursale_reception) {
+            abort_unless($actor->role_enum === 'adminSuccursale' &&
+                $actor->Idsuccursale === $parcel->Idsuccursale_reception, 403,
+                'Seule la succursale de destination peut valider le retrait.');
+        } else {
+            abort_if($actor->role_enum === 'adminSuccursale', 409, 'Réception non confirmée.');
+        }
+    }
+
     public function renew(Request $request, $id)
     {
-        abort_unless(in_array($request->user()->role_enum, ['adminAgence', 'superAdmin']), 403);
+        abort_unless(in_array($request->user()->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale']), 403);
         return DB::transaction(function () use ($request, $id) {
             $parcel = $this->scope($request)->lockForUpdate()->findOrFail($id);
+            if ($parcel->recu_le) {
+                $this->checkPickup($request, $parcel);
+            }
             abort_unless(in_array($parcel->statut_enum, ['enregistre', 'en_transit']), 409, 'Remise déjà effectuée.');
             return ['otp' => $this->generate($parcel)];
         });
@@ -163,6 +187,7 @@ class ColisController extends Controller
         $data = $request->validate(['statut_enum' => 'required|in:livre,recupere', 'otp_saisi' => 'required_if:statut_enum,livre|digits_between:4,6']);
         return DB::transaction(function () use ($request, $id, $data) {
             $parcel = $this->scope($request)->lockForUpdate()->findOrFail($id);
+            $this->checkPickup($request, $parcel);
             if ($data['statut_enum'] === 'livre') {
                 abort_unless($parcel->statut_enum === 'en_transit' && $parcel->courses()->where('courses.statut_enum', 'termine')->exists(),
                     409, 'Terminez le trajet avant la remise.');
@@ -181,6 +206,7 @@ class ColisController extends Controller
             } else {
                 abort_unless($parcel->statut_enum === 'livre', 409, 'Validez le code de remise au préalable.');
                 $parcel->recupere_le = now();
+                $parcel->retire_par = $request->user()->id;
             }
             $parcel->statut_enum = $data['statut_enum'];
             $parcel->save();
@@ -190,7 +216,7 @@ class ColisController extends Controller
 
     public function destroy(Request $request, $id)
     {
-        abort_unless(in_array($request->user()->role_enum, ['adminAgence', 'superAdmin']), 403);
+        abort_unless(in_array($request->user()->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale']), 403);
         return DB::transaction(function () use ($request, $id) {
             $parcel = $this->scope($request)->lockForUpdate()->findOrFail($id);
             abort_if($parcel->statut_enum !== 'enregistre' || $parcel->courses()->exists() || !$parcel->reference,

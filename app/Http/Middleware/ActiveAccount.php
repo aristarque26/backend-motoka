@@ -15,7 +15,7 @@ class ActiveAccount
             return response()->json(['message' => 'Compte désactivé.'], 401);
         }
 
-        if ($user->role_enum === 'adminSuccursale' && $request->is('api/courses', 'api/courses/*')
+        if ($user->role_enum === 'adminSuccursale' && !$request->is('api/logout', 'api/me')
             && (!$user->Idsuccursale || !$user->succursale()->where('Idagence', $user->Idagence)->exists())) {
             return response()->json(['message' => 'Aucune succursale affectée.'], 403);
         }

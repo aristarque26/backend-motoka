@@ -19,11 +19,11 @@ class ChauffeurController extends Controller
     }
 
     /**
-     * Vérifier si l'utilisateur connecté est admin_agence ou super_admin
+     * Vérifier le droit de gestion des chauffeurs
      */
-    private function isAdminOrSuperAdmin($user)
+    private function canManageDrivers($user)
     {
-        return in_array($user->role_enum, ['adminAgence', 'superAdmin']);
+        return in_array($user->role_enum, ['adminAgence', 'superAdmin', 'adminSuccursale']);
     }
 
     /**
@@ -62,7 +62,7 @@ class ChauffeurController extends Controller
         try {
             $user = $request->user();
 
-            if (!$this->isAdminOrSuperAdmin($user)) {
+            if (!$this->canManageDrivers($user)) {
                 return response()->json([
                     'message' => 'Accès non autorisé'
                 ], 403);
@@ -76,6 +76,9 @@ class ChauffeurController extends Controller
                 $query->where('Idagence', $user->Idagence);
             }
 
+            if ($user->role_enum === 'adminSuccursale') {
+                $query->where('Idsuccursale', $user->Idsuccursale);
+            }
             // Filtre par statut
             if ($request->filled('q')) {
                 $like = '%'.$request->string('q').'%';
@@ -122,7 +125,7 @@ class ChauffeurController extends Controller
         try {
             $user = $request->user();
 
-            if (!$this->isAdminOrSuperAdmin($user)) {
+            if (!$this->canManageDrivers($user)) {
                 return response()->json(['message' => 'Accès non autorisé'], 403);
             }
 
@@ -158,7 +161,7 @@ class ChauffeurController extends Controller
                 'role_enum' => 'chauffeur',
                 'photo' => 'default-avatar.png',
                 'Idagence' => $agenceId,
-                'Idsuccursale' => $request->Idsuccursale,
+                'Idsuccursale' => $user->Idsuccursale ?? $request->Idsuccursale,
                 'est_actif' => true,
             ]);
 
@@ -182,8 +185,9 @@ class ChauffeurController extends Controller
     private function account(Request $request, int $id, bool $lock = false): User
     {
         $actor = $request->user();
-        abort_unless($this->isAdminOrSuperAdmin($actor), 403);
+        abort_unless($this->canManageDrivers($actor), 403);
         return User::where('role_enum', 'chauffeur')
+            ->when($actor->role_enum === 'adminSuccursale', fn ($q) => $q->where('Idsuccursale', $actor->Idsuccursale))
             ->when($actor->role_enum !== 'superAdmin', fn ($q) => $q->where('Idagence', $actor->Idagence))
             ->when($lock, fn ($q) => $q->lockForUpdate())
             ->findOrFail($id);
@@ -191,7 +195,9 @@ class ChauffeurController extends Controller
 
     public function show(Request $request, int $id)
     {
-        return $this->account($request, $id)->load(['chauffeur', 'agence:Idagence,nom', 'succursale:Idsuccursale,nom']);
+        $account = $this->account($request, $id)->load(['chauffeur', 'agence:Idagence,nom', 'succursale:Idsuccursale,nom']);
+        $account->chauffeur?->refreshCourseTotals();
+        return $account;
     }
 
     public function courses(Request $request, int $id)

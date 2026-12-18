@@ -24,7 +24,18 @@ class TicketSupp extends Model
         'Idutilisateur'
     ];
 
-    // Relations
+    protected $hidden = ['source_id'];
+
+    public function agence()
+    {
+        return $this->belongsTo(Agence::class, 'Idagence', 'Idagence');
+    }
+
+    public function responsable()
+    {
+        return $this->belongsTo(User::class, 'responsable_id');
+    }
+
     public function utilisateur()
     {
         return $this->belongsTo(User::class, 'Idutilisateur', 'id');

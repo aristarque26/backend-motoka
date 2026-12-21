@@ -62,6 +62,8 @@ class ItineraryController extends Controller
         $required = $line ? 'sometimes|required' : 'required';
         $amount = 'nullable|numeric|decimal:0,2|min:0|max:9999999999999.99';
         $data = $request->validate([
+            'etapes' => 'sometimes|array|list|max:3',
+            'etapes.*' => 'required|integer|min:1|distinct',
             'nom' => "$required|string|max:255",
             'adresse_depart' => "$required|string|max:50",
             'adresse_arrivee' => "$required|string|max:50",
@@ -97,6 +99,28 @@ class ItineraryController extends Controller
                 abort_if(array_key_exists($key, $data) && $data[$key] != $line->$key, 409,
                     'Cette ligne est utilisée. Créez une autre ligne pour changer de succursale.');
             }
+        }
+        if (isset($data['etapes'])) {
+            $ids = array_map('intval', $data['etapes']);
+            $old = $line?->etapes ?? [];
+            if ($ids === array_column($old, 'Idsuccursale')) {
+                unset($data['etapes']);
+            } else {
+                abort_if($line && $line->courses()->exists(), 409, 'Les étapes de cette ligne sont verrouillées.');
+                $branches = Succursale::where('Idagence', $agency)->whereIn('Idsuccursale', $ids)
+                    ->get(['Idsuccursale', 'nom', 'ville', 'adresse'])->keyBy('Idsuccursale');
+                abort_if($branches->count() !== count($ids), 422, 'Choisissez des étapes distinctes de la même agence.');
+                // Conserver les adresses de la ligne même si une succursale déménage.
+                $data['etapes'] = array_map(fn ($id) => $branches[$id]->toArray(), $ids);
+            }
+        }
+        $stops = $data['etapes'] ?? $line?->etapes ?? [];
+        if ($stops) {
+            $ends = $data + $merged;
+            $points = [$ends['Idsuccursale_depart'] ?? null, $ends['Idsuccursale_arrivee'] ?? null,
+                ...array_column($stops, 'Idsuccursale')];
+            abort_if(in_array(null, $points, true) || count(array_unique($points)) !== count($points),
+                422, 'Sélectionnez un départ, des étapes et une arrivée distincts.');
         }
         return $data;
     }

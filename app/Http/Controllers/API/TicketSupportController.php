@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
+use App\Services\Inbox;
 use App\Models\TicketSupp;
 use App\Models\User;
 use Illuminate\Http\Request;
@@ -103,6 +104,7 @@ class TicketSupportController extends Controller
             $ticket->niveau = $level;
             $ticket->source_id = $channel['source_id'] ?? null;
             $ticket->save();
+            Inbox::support($ticket, 'Nouveau ticket');
             if (isset($source)) {
                 $this->logMessage($source, $actor, 'Demande technique transmise à Motoka.', true);
             }
@@ -145,6 +147,7 @@ class TicketSupportController extends Controller
             $ticket = $this->scope($actor)->lockForUpdate()->findOrFail($id);
             abort_if($ticket->statut_ENUM === 'ferme', 409, 'Ce ticket est fermé.');
             $this->logMessage($ticket, $actor, $text, false);
+            Inbox::support($ticket, 'Réponse au ticket');
             return response()->noContent();
         });
     }
@@ -179,6 +182,10 @@ class TicketSupportController extends Controller
                 }, true);
             }
             $ticket->save();
+            Inbox::support($ticket, match ($data['statut_ENUM'] ?? null) {
+                'en_cours'=>'Ticket en traitement', 'resolu'=>'Ticket résolu', 'ferme'=>'Ticket fermé',
+                default=>'Attribution du ticket',
+            });
             return response()->noContent();
         });
     }

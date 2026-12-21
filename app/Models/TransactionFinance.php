@@ -9,6 +9,13 @@ class TransactionFinance extends Model
 {
     use HasFactory;
 
+    protected static function booted(): void
+    {
+        static::saving(function (self $entry) {
+            CashDay::guardEntry($entry->Idsuccursale, $entry->devise ?? 'CDF', $entry->Date_Paiement);
+        });
+    }
+
     protected $table = 'transactions_finances';
     protected $primaryKey = 'IdTransactionFinance';
     public $incrementing = true;

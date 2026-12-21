@@ -119,9 +119,19 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
 
     // CRUD standard
     Route::apiResource('vehicules', VehiculeController::class)->middlewareFor('store', SubscriptionQuota::class.':vehicules');
+    Route::get('/flotte', [\App\Http\Controllers\API\PositionController::class, 'fleet']);
+    Route::get('/courses/{id}/positions', [\App\Http\Controllers\API\PositionController::class, 'index']);
+    Route::post('/courses/{id}/positions', [\App\Http\Controllers\API\PositionController::class, 'store']);
     Route::post('/courses/{id}/signaler', [CourseControlleur::class, 'signal']);
     Route::get('/courses/succursales', [CourseControlleur::class, 'branches']);
     Route::post('/courses/clients', [CourseControlleur::class, 'createClient']);
+    Route::prefix('notifications')->controller(\App\Http\Controllers\API\NotificationController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::get('/compteur', 'count');
+        Route::post('/marquer-lue/{id}', 'read');
+        Route::post('/tout-lire', 'readAll');
+    });
+
     Route::prefix('support')->controller(TicketSupportController::class)->group(function () {
         Route::get('/', 'index');
         Route::post('/', 'store');
@@ -135,8 +145,18 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::post('/colis/{id}/code', [ColisController::class, 'renew']);
     Route::apiResource('colis', ColisController::class);
     Route::apiResource('itineraries', ItineraryController::class);
+    Route::post('/courses/{id}/embarquement', [PassagerController::class, 'board']);
+    Route::get('/passagers/{id}/reglements', [PassagerController::class, 'payments']);
+    Route::post('/passagers/{id}/reglements', [PassagerController::class, 'pay']);
     Route::post('/passagers/{id}/billet', [PassagerController::class, 'issue']);
     Route::apiResource('passagers', PassagerController::class);
+    Route::get('/dashboard/statistiques', [\App\Http\Controllers\API\DashboardController::class, 'index']);
+    Route::post('/documents/logo/{id}', [\App\Http\Controllers\API\DocumentController::class, 'logo'])->whereNumber('id');
+    Route::get('/documents/{type}/{id?}', [\App\Http\Controllers\API\DocumentController::class, 'download'])->whereNumber('id');
+    Route::get('/finances/caisse', [\App\Http\Controllers\API\CashController::class, 'index']);
+    Route::post('/finances/caisse', [\App\Http\Controllers\API\CashController::class, 'change']);
+    Route::get('/finances/affectations', [\App\Http\Controllers\API\ProfitController::class, 'options']);
+    Route::get('/finances/rentabilite', [\App\Http\Controllers\API\ProfitController::class, 'index']);
     Route::get('/finances/rapport', [\App\Http\Controllers\API\TransactionFinanceController::class, 'rapport']);
     foreach ([
         'transactions-finances' => \App\Http\Controllers\API\TransactionFinanceController::class,

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\API;
 use App\Http\Controllers\Controller;
 use App\Models\Client;
 use App\Models\Colis;
+use App\Services\Inbox;
 use App\Models\Course;
 use App\Models\Succursale;
 use Illuminate\Http\Request;
@@ -207,6 +208,7 @@ class ColisController extends Controller
                 abort_unless($parcel->statut_enum === 'livre', 409, 'Validez le code de remise au préalable.');
                 $parcel->recupere_le = now();
                 $parcel->retire_par = $request->user()->id;
+                Inbox::collected($parcel->Idagence, $parcel->Idsuccursale, $parcel->CodeColis, $parcel->getKey());
             }
             $parcel->statut_enum = $data['statut_enum'];
             $parcel->save();

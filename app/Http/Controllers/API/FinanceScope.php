@@ -96,8 +96,11 @@ trait FinanceScope
             'mode_paiement_Enum' => 'required|in:especes,carte_bancaire,m_pesa,orange_money,airtel_money',
             $date => 'required|date_format:Y-m-d|before_or_equal:'.now('Africa/Lubumbashi')->toDateString(),
             ($expense ? 'Montant' : 'montant') => 'required|numeric|decimal:0,2|min:0.01|max:9999999999999.99',
-            'Idcource' => 'prohibited', 'IdMaintenance' => 'prohibited', 'IdSalaireChauffeur' => 'prohibited',
+            'Idcource' => $expense ? 'nullable|integer|min:1' : 'prohibited', 'IdMaintenance' => 'prohibited', 'IdSalaireChauffeur' => 'prohibited',
         ] + ($expense ? [
+            'Idvehicule' => 'nullable|integer|min:1',
+            'litres' => 'nullable|numeric|decimal:0,2|gt:0|max:99999999.99',
+            'poste' => 'nullable|in:peage,stationnement,mission,reparation',
             'Libelle' => 'required|string|max:50',
             'typeDepense_ENUM' => 'required|in:carburant,salaire,maintenance,assurance,taxe,autre',
             'justificatif_url' => 'nullable|url|max:50',
@@ -123,8 +126,28 @@ trait FinanceScope
         if ($driver) {
             abort_if($data['typeDepense_ENUM'] === 'salaire', 403);
         }
+        if ($expense) {
+            $category = $data['typeDepense_ENUM'];
+            abort_if(isset($data['poste']) && $category !== ($data['poste'] === 'reparation' ? 'maintenance' : 'autre'),
+                422, 'Poste incompatible avec la catégorie.');
+            abort_if(isset($data['litres']) && $category !== 'carburant', 422, 'Volume réservé au carburant.');
+            if (isset($data['Idcource'])) {
+                $trip = \App\Models\Course::where('Idagence',$data['Idagence'])->findOrFail($data['Idcource']);
+                abort_if($driver && (!$actor->chauffeur || $actor->chauffeur->Idchauffeur != $trip->Idchauffeur),403);
+                abort_if($trip->statut_enum === 'annulee',409,'Course annulée.');
+                abort_if($data['Idsuccursale'] && $data['Idsuccursale'] != $trip->Idsuccursale,403);
+                abort_if(isset($data['Idvehicule']) && $trip->Idvehicule != $data['Idvehicule'],422,'Véhicule différent de celui de la course.');
+                $data['Idsuccursale'] = $trip->Idsuccursale;
+                $data['Idvehicule'] = $trip->Idvehicule;
+            } elseif (isset($data['Idvehicule'])) {
+                abort_if($driver,403,'Sélectionnez votre course pour rattacher le véhicule.');
+                $vehicle = \App\Models\Vehicule::where('Idagence',$data['Idagence'])->findOrFail($data['Idvehicule']);
+                abort_if($data['Idsuccursale'] && $data['Idsuccursale'] != $vehicle->Idsuccursale,403);
+                $data['Idsuccursale'] = $vehicle->Idsuccursale;
+            }
+        }
         $query = $driver ? Depense::where('saisi_par', $actor->id) : $this->scoped($request, $expense);
-        $entry = $query->firstOrCreate(['reference_saisie' => $data['reference_saisie']], $data);
+        $entry = DB::transaction(fn () => $query->firstOrCreate(['reference_saisie' => $data['reference_saisie']], $data));
         abort_if($entry->annule_le || (clone $entry)->fill($data)->isDirty(), 409, 'Référence de saisie déjà utilisée.');
         return response()->json(['success' => true, 'data' => $entry], $entry->wasRecentlyCreated ? 201 : 200);
     }

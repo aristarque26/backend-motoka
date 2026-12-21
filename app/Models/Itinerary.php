@@ -15,6 +15,7 @@ class Itinerary extends Model
     protected $keyType = 'int';
 
     protected $fillable = [
+        'etapes',
         'nom',
         'adresse_depart',
         'latitude_depart',
@@ -32,6 +33,7 @@ class Itinerary extends Model
     ];
 
     protected $casts = [
+        'etapes' => 'array',
         'latitude_depart' => 'decimal:8',
         'longitude_depart' => 'decimal:8',
         'latitude_arrivee' => 'decimal:8',

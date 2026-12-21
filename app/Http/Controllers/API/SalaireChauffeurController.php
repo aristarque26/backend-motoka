@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
+use App\Services\Inbox;
 use App\Models\Chauffeur;
 use App\Models\User;
 use Illuminate\Http\Request;
@@ -118,6 +119,7 @@ class SalaireChauffeurController extends Controller
                 409, 'Les montants ont changé. Recalculez la fiche avant le paiement.');
             $slip->Statut_Salaire_ENUM = 'paye';
             $slip->Date_paiement = now();
+            Inbox::salary($account, $slip->getKey(), $slip->Mois.'/'.$slip->Annee);
             $slip->paye_par = $request->user()->id;
             $slip->mode_paiement = $data['mode_paiement'];
             $slip->save();

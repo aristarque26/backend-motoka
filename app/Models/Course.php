@@ -17,7 +17,7 @@ class Course extends Model
         'nomCourse',
         'type_course',
         'Iditinerary',
-        'departureTime',
+        'departureTime', 'arrivalTime',
         'passengers',
         'load',
         'poids_total',
@@ -55,10 +55,11 @@ class Course extends Model
     protected $hidden = ['commission_salarie'];
 
     protected $casts = [
+        'passages' => 'array',
         'depart_signale_le' => 'datetime', 'arrivee_signale_le' => 'datetime',
         'depart_confirme_le' => 'datetime', 'arrivee_confirme_le' => 'datetime',
         'terminee_le' => 'datetime', 'commission_salarie' => 'decimal:2',
-        'departureTime' => 'datetime',
+        'departureTime' => 'datetime', 'arrivalTime' => 'datetime',
         'poids_total' => 'decimal:2',
         'LatitudeDepart' => 'decimal:8',
         'LongitudeDepart' => 'decimal:8',

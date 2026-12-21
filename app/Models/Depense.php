@@ -9,6 +9,13 @@ class Depense extends Model
 {
     use HasFactory;
 
+    protected static function booted(): void
+    {
+        static::saving(function (self $entry) {
+            CashDay::guardEntry($entry->Idsuccursale, $entry->devise ?? 'CDF', $entry->Date_Depense);
+        });
+    }
+
     protected $table = 'depenses';
     protected $primaryKey = 'IdDepense';
     public $incrementing = true;
@@ -17,6 +24,7 @@ class Depense extends Model
     protected $hidden = ['reference_saisie'];
 
     protected $fillable = [
+        'Idcource', 'Idvehicule', 'litres', 'poste',
         'reference_saisie', 'saisi_par', 'devise', 'mode_paiement_Enum',
         'Libelle',
         'Montant',
@@ -30,7 +38,7 @@ class Depense extends Model
     protected $casts = [
         'annule_le' => 'datetime',
         'Date_Depense' => 'datetime',
-        'Montant' => 'decimal:2',
+        'Montant' => 'decimal:2', 'litres' => 'decimal:2',
     ];
 
     // Relations

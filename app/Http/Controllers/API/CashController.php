@@ -142,6 +142,18 @@ class CashController extends Controller
         return response()->json(['data'=>$this->report($r, ...$this->scope($r))])->header('Cache-Control','private, no-store');
     }
 
+    public function history(Request $r)
+    {
+        [$agency, $branch, $names] = $this->scope($r);
+        $r->validate(['page' => 'sometimes|integer|min:1']);
+        $sessions = CashDay::whereIn('Idsuccursale', array_filter(array_keys($names)))
+            ->where('devise', $r->devise)->where('jour', '<=', $r->jour)
+            ->whereNotNull('ferme_le')->orderByDesc('jour')->orderByDesc('id')
+            ->paginate(15, ['id','Idsuccursale','jour','devise','compte','ecart','ferme_le'])
+            ->through(fn ($row) => ['nom' => $names[$row->Idsuccursale]] + $row->toArray());
+        return response()->json(['data'=>$sessions])->header('Cache-Control','private, no-store');
+    }
+
     public function change(Request $r)
     {
         $r->validate(['action'=>'required|in:ouvrir,fermer', 'centimes'=>'required|integer|min:0|max:999999999999999',

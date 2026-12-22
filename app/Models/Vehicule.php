@@ -28,6 +28,7 @@ class Vehicule extends Model
         'Date_Expir_Assurance',
         'visiteTech',
         'kilometrage',
+        'km_estimes',
         'proprietaire_type',
         'commission_fixe_course',
         'Idchauffeur',

@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\API;
 
+use App\Services\RecordHistory;
+
 use App\Http\Controllers\Controller;
 use App\Models\Agence;
 use Illuminate\Http\Request;
@@ -9,12 +11,18 @@ use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use App\Models\Abonnement;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use App\Models\User;
 
 class AgenceController extends Controller
 {
     public function __construct()
     {
-        $this->middleware('auth:sanctum')->except(['registerFull']);
+        $this->middleware('auth:sanctum')->except(['registerFull', 'registrationCode']);
         $this->middleware('role:superAdmin')->only(['index', 'show', 'store', 'update', 'destroy', 'toggleStatus', 'updatePlan']);
     }
 
@@ -41,9 +49,19 @@ class AgenceController extends Controller
         return $query->orderByDesc('Idagence')->paginate(10)->withQueryString();
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
         $agency = Agence::withCount(['succursales', 'vehicules', 'chauffeurs', 'courses'])->findOrFail($id);
+        if ($request->rubrique === 'courses') {
+            return RecordHistory::courses($request, DB::table('courses')->where('Idagence', $agency->getKey()));
+        }
+        if ($request->rubrique === 'administrateurs') {
+            return RecordHistory::page($request, $agency->users()->where('role_enum', 'adminAgence')
+                ->select('id','name','email','est_actif')->latest('id'));
+        }
+        if ($request->rubrique === 'apercu') {
+            return response()->json($agency);
+        }
         $agency->setRelation('administrateurs', $agency->users()->where('role_enum', 'adminAgence')
             ->get(['id', 'name', 'email', 'est_actif']));
 
@@ -100,78 +118,99 @@ class AgenceController extends Controller
         return response()->json(['message' => 'Agence créée', 'agence' => $agency->refresh()], 201);
     }
 
-    public function registerFull(Request $request)
+    private function registrationKey(string $email): string
     {
-        $validator = Validator::make($request->all(), [
-            // Agence
-            'agence_nom' => 'required|string|max:100',
-            'agence_slug' => 'nullable|string|max:100|unique:agences,slug',
-            'agence_email' => 'required|email|unique:agences,email',
-            'agence_telephone' => 'required|string|max:20',
-            'agence_adresse' => 'nullable|string|max:255',
-            
-            // Admin
-            'admin_name' => 'required|string|max:255',
-            'admin_email' => 'required|email|unique:users,email',
-            'admin_password' => 'required|min:6',
-            'admin_telephone' => 'required|string|max:20',
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json(['errors' => $validator->errors()], 422);
-        }
-
-        try {
-            return \Illuminate\Support\Facades\DB::transaction(function () use ($request) {
-                // Générer le slug si non fourni
-                $slug = $request->agence_slug ?: \Illuminate\Support\Str::slug($request->agence_nom);
-                
-                // S'assurer que le slug est unique (si généré)
-                $originalSlug = $slug;
-                $count = 1;
-                while (\App\Models\Agence::where('slug', $slug)->exists()) {
-                    $slug = $originalSlug . '-' . $count++;
-                }
-
-                // 1. Créer l'agence
-                $agence = Agence::create([
-                    'nom' => $request->agence_nom,
-                    'slug' => $slug,
-                    'email' => $request->agence_email,
-                    'telephone' => $request->agence_telephone,
-                    'adresse' => $request->agence_adresse,
-                    'plan_enum' => 'starter',
-                    'IdAbonnement' => Abonnement::where('slug', 'starter')->value('IdAbonnement'),
-                    'statut_enum' => 'actif',
-                ]);
-
-                // 2. Créer l'administrateur
-                $admin = \App\Models\User::create([
-                    'name' => $request->admin_name,
-                    'email' => $request->admin_email,
-                    'password' => \Illuminate\Support\Facades\Hash::make($request->admin_password),
-                    'telephone' => $request->admin_telephone,
-                    'role_enum' => 'adminAgence',
-                    'Idagence' => $agence->Idagence,
-                    'est_actif' => true,
-                ]);
-
-                return response()->json([
-                    'message' => 'Agence et administrateur créés avec succès',
-                    'agence' => $agence,
-                    'admin' => $admin,
-                    'token' => $admin->createToken('auth_token')->plainTextToken,
-                ], 201);
-            });
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => 'Erreur lors de la création',
-                'error' => $e->getMessage()
-            ], 500);
-        }
+        return 'agency-signup:'.hash('sha256', $email);
     }
 
-    // Modifier une agence (super_admin uniquement)
+    public function registrationCode(Request $request)
+    {
+        $email = Str::lower(trim($request->validate(['admin_email'=>'required|string|email|max:255'])['admin_email']));
+        $plan = Abonnement::where('slug', 'starter')->first();
+        abort_unless($plan, 503, 'Offre Starter indisponible.');
+        $key = $this->registrationKey($email);
+        abort_unless(Cache::add($key.':cooldown', true, 60), 429, 'Attendez une minute avant de demander un autre code.');
+        $code = (string) random_int(100000, 999999);
+        try {
+            Cache::put($key, ['hash'=>Hash::make($code), 'remaining'=>5, 'expires'=>now()->addMinutes(10)->getTimestamp()], 600);
+            Mail::raw("Votre code Motoka est $code. Il expire dans 10 minutes. Ne le communiquez à personne. Si vous n’avez pas demandé ce code, ignorez ce message.",
+                fn ($message) => $message->to($email)->subject('Création de votre agence Motoka'));
+        } catch (\Throwable $failure) {
+            Cache::forget($key);
+            Cache::forget($key.':cooldown');
+            report($failure);
+            return response()->json(['message'=>'Impossible d’envoyer le code.'], 503);
+        }
+        return ['plan'=>$plan->only(['nomAgence','prix_mensuel','prix_annuel','devise','max_succursales','max_vehicules','max_utilisateurs'])];
+    }
+
+    public function registerFull(Request $request)
+    {
+        foreach (['admin_email','agence_email'] as $field) {
+            if (is_string($request->input($field))) {
+                $request->merge([$field=>Str::lower(trim($request->input($field)))]);
+            }
+        }
+        $data = $request->validate([
+            'agence_nom'=>'required|string|max:50', 'agence_slug'=>'nullable|string|max:50|alpha_dash',
+            'agence_email'=>'required|string|email|max:50', 'agence_telephone'=>'required|string|max:20',
+            'agence_adresse'=>'nullable|string|max:50', 'admin_name'=>'required|string|max:255',
+            'admin_email'=>'required|string|email|max:255', 'admin_password'=>'required|string|min:8|max:72',
+            'admin_telephone'=>'required|string|max:20', 'code'=>'required|digits:6',
+        ]);
+        $key = $this->registrationKey($data['admin_email']);
+        return Cache::lock($key.':lock', 15)->block(3, function () use ($key, $data) {
+            $challenge = Cache::get($key);
+            $expires = $challenge['expires'] ?? null;
+            if (!is_int($expires) || $expires <= now()->getTimestamp()) {
+                Cache::forget($key);
+                throw ValidationException::withMessages(['code'=>'Code expiré ou indisponible. Demandez un nouveau code.']);
+            }
+            if (!Hash::check((string) $data['code'], $challenge['hash'])) {
+                if (--$challenge['remaining'] > 0) {
+                    Cache::put($key, $challenge, now()->setTimestamp($expires));
+                } else {
+                    Cache::forget($key);
+                }
+                throw ValidationException::withMessages(['code'=>'Code incorrect ou expiré. Demandez un nouveau code après cinq essais.']);
+            }
+            Validator::make($data, [
+                'agence_email'=>'unique:agences,email', 'admin_email'=>'unique:users,email',
+                'agence_slug'=>'nullable|unique:agences,slug',
+            ], [
+                'agence_email.unique'=>'Cette adresse est déjà utilisée par une agence.',
+                'admin_email.unique'=>'Un compte existe déjà avec cette adresse. Connectez-vous.',
+            ])->validate();
+            $result = DB::transaction(function () use ($data) {
+                $plan = Abonnement::where('slug', 'starter')->first();
+                abort_unless($plan, 503, 'Offre Starter indisponible.');
+                $base = $data['agence_slug'] ?? (Str::slug($data['agence_nom']) ?: 'agence');
+                $base = Str::limit($base, 50, '');
+                $slug = $base;
+                for ($n = 1; Agence::where('slug', $slug)->exists(); $n++) {
+                    $slug = Str::limit($base, 40, '').'-'.$n;
+                }
+                $agence = Agence::create([
+                    'nom'=>$data['agence_nom'], 'slug'=>$slug, 'email'=>$data['agence_email'],
+                    'telephone'=>$data['agence_telephone'], 'adresse'=>$data['agence_adresse'] ?? null,
+                    'plan_enum'=>'starter', 'IdAbonnement'=>$plan->getKey(), 'statut_enum'=>'actif',
+                ]);
+                $admin = User::create([
+                    'name'=>$data['admin_name'], 'email'=>$data['admin_email'], 'password'=>Hash::make($data['admin_password']),
+                    'telephone'=>$data['admin_telephone'], 'role_enum'=>'adminAgence',
+                    'Idagence'=>$agence->getKey(), 'est_actif'=>true,
+                ]);
+                $admin->forceFill(['email_verified_at'=>now()])->save();
+                return response()->json([
+                    'message'=>'Agence et administrateur créés avec succès', 'agence'=>$agence, 'admin'=>$admin,
+                    'token'=>$admin->createToken('auth_token')->plainTextToken,
+                ], 201);
+            });
+            Cache::forget($key);
+            return $result;
+        });
+    }
+
     public function update(Request $request, $id)
     {
         $agency = Agence::findOrFail($id);

@@ -548,6 +548,12 @@ class CourseControlleur extends Controller
                 $course->depart_confirme_par = $user->id;
             }
             if ($status === 'termine') {
+                if ($wasActive && $course->isDirty('statut_enum') && $vehicleId) {
+                    $distance = $course->Distance_Km ?: $course->itinerary?->distance_km_estimee;
+                    if ($distance > 0) {
+                        Vehicule::whereKey($vehicleId)->increment('km_estimes', (float) $distance);
+                    }
+                }
                 $course->arrivee_confirme_le = now();
                 $course->arrivee_confirme_par = $user->id;
                 $driver = Chauffeur::lockForUpdate()->findOrFail($course->Idchauffeur);

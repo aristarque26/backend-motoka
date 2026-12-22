@@ -34,6 +34,22 @@ class Inbox
                 ->whereIn('Idsuccursale', array_filter($branches))));
     }
 
+    public static function vehicle(\App\Models\Vehicule $vehicle, array $alert): void
+    {
+        $admins = self::managers($vehicle->Idagence, [$vehicle->Idsuccursale])->where('est_actif', true)->get();
+        foreach ($admins as $user) {
+            $key = [$user->id, $user->role_enum, $user->Idagence, $user->Idsuccursale,
+                $vehicle->getKey(), $alert['IdAlertemaintenance'], $alert['phase'] ?? ''];
+            DB::table('inbox')->insertOrIgnore([
+                'alerte_unique'=>hash('sha256', json_encode($key)),
+                'user_id'=>$user->id, 'role_enum'=>$user->role_enum, 'Idagence'=>$user->Idagence,
+                'Idsuccursale'=>$user->Idsuccursale, 'type'=>'vehicule', 'resource_id'=>$vehicle->getKey(),
+                'titre'=>'Véhicule · '.$vehicle->immatriculation,
+                'message'=>mb_substr($alert['type_alerte'].' · '.$alert['message'], 0, 255), 'created_at'=>now(),
+            ]);
+        }
+    }
+
     public static function assignment(Course $course): void
     {
         $users = User::where('Idagence', $course->Idagence)->where('role_enum', 'chauffeur')

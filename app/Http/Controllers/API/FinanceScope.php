@@ -73,6 +73,20 @@ trait FinanceScope
         if (!$expense) {
             $query->with('course:Idcource,nomCourse,frais_fret', 'chauffeur:Idchauffeur,nomChauffeur');
         }
+        $request->validate(['q' => 'nullable|string|max:100']);
+        if ($request->filled('q')) {
+            $text = trim($request->input('q'));
+            $pattern = '%'.$text.'%';
+            $query->where(function ($match) use ($expense, $text, $pattern) {
+                $match->where($expense ? 'Libelle' : 'description', 'like', $pattern);
+                if (!$expense) $match->orWhere('reference_paiement', 'like', $pattern);
+                $match->orWhereIn('Idcource', \App\Models\Course::query()
+                    ->select('Idcource')->where('nomCourse', 'like', $pattern));
+                if (preg_match('/^#?([0-9]+)$/', $text, $found)) {
+                    $match->orWhere('Idcource', $found[1]);
+                }
+            });
+        }
         return ['success' => true, 'data' => $request->has('page') ? $query->paginate(20) : $query->get()];
     }
 

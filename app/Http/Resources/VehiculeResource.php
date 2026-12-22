@@ -34,6 +34,7 @@ class VehiculeResource extends JsonResource
                 'visite_technique' => $this->visiteTech ? $this->visiteTech->toDateString() : null,
             ],
             'kilometrage' => $this->kilometrage,
+            'km_estimes' => (float) $this->km_estimes,
             'proprietaire_type' => $this->proprietaire_type,
             'Idchauffeur' => $this->Idchauffeur,
             'proprietaire' => $this->whenLoaded('proprietaire'),

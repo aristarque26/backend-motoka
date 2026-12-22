@@ -24,7 +24,14 @@ En local, utiliser `http://127.0.0.1:8000/api` depuis le poste de développement
 
 3. Ajouter `Authorization: Bearer JETON_DE_TEST` aux appels protégés. Au rechargement, `GET /me` retourne directement le compte, avec ses relations selon le rôle. Lire `role_enum`, `Idagence` et `Idsuccursale`. Un compte chauffeur peut ne pas encore avoir de profil.
 4. `PUT /user/change-password` reçoit `current_password`, `new_password` et `new_password_confirmation`. `POST /logout` termine la session. Vider le cache de l’ancien utilisateur, y compris lors d’un changement de jeton.
-5. Pour l’inscription publique `POST /register-agence`, fournir `agence_nom`, `agence_email`, `agence_telephone`, `admin_name`, `admin_email`, `admin_password` et `admin_telephone`. La réponse 201 contient `agence`, `admin` et `token`.
+5. L’inscription publique exige désormais la vérification de l’adresse du premier administrateur. Les anciens clients doivent demander un code avant la création.
+
+#### Création autonome d’une agence
+
+- Envoyer `POST /register-agence/code` avec `{"admin_email":"direction@example.org"}`. Le serveur envoie un code à six chiffres à cette adresse et renvoie `plan` avec le nom, les quotas, la devise et les prix mensuel et annuel de Starter. Attendre 60 secondes avant de demander un nouvel envoi.
+- Envoyer `POST /register-agence` avec `agence_nom`, `agence_email`, `agence_telephone`, `admin_name`, `admin_email`, `admin_password` (8 à 72 caractères) et `code`. Les champs `agence_adresse` et `agence_slug` sont facultatifs. Limites de 50 caractères pour le nom, l’adresse physique et l’e-mail de l’agence et de 20 pour les téléphones.
+- Le code expire après 10 minutes ou cinq erreurs. Un nouvel envoi invalide le code précédent. Un échec de validation renvoie 422, une limitation de fréquence renvoie 429.
+- La réponse 201 contient `agence`, `admin` et `token`. Le mobile ouvre la session avec `admin` et conserve le jeton dans le stockage sécurisé. Le serveur impose le rôle `adminAgence` et le plan Starter. Aucun paiement n’est effectué.
 
 ### Réponses à normaliser
 
@@ -75,6 +82,25 @@ Le serveur contrôle les autorisations. Pour reproduire les menus du mobile, con
 <a id="administration"></a>
 ## 3. Agences, abonnements, succursales et comptes
 
+### Fiches et historiques paginés
+
+Les appels ci-dessous utilisent GET. Envoyer `taille=5` pour un aperçu ou `taille=20&page=1` pour la liste complète. Lire `data`, `total`, `current_page` et `last_page` au premier niveau. Charger la suite tant que `current_page < last_page`. Les appels historiques sans les nouveaux paramètres conservent leur format.
+
+| Fiche | Paramètres |
+|---|---|
+| `/succursales/{id}` | `rubrique=apercu` renvoie la fiche et les totaux sans listes. Les rubriques paginées sont `courses`, `personnel`, `vehicules`, `colis`, `recettes` et `depenses`. |
+| `/agences/{id}` | `rubrique=apercu` allège la fiche. `rubrique=administrateurs` ou `rubrique=courses` renvoie une page. Accès plateforme uniquement. |
+| `/agences/{id}/abonnement` | `rubrique=historique` donne accès aux opérations au-delà des 20 dernières. Accès interdit à l’administrateur de succursale. |
+| `/admin/chauffeurs/{id}/courses` | Envoyer `taille`. L’identifiant désigne le compte utilisateur. |
+| `/vehicules/{id}` | `rubrique=courses` renvoie les trajets du véhicule. |
+| `/vehicules/{id}/maintenances` | Envoyer `taille`. Le champ `cout_total` couvre toutes les pages. |
+| `/admin/chauffeurs/{id}/salaires` et `/chauffeur/salaires` | Envoyer `taille`. Filtres facultatifs `etat=paid` ou `pending` et `periode=AAAA-MM`. Le chauffeur voit seulement ses versements effectués. |
+
+Sur la fiche succursale, choisir `sens=depart` ou `sens=arrivee` pour les courses et les colis. Les arrivées de courses incluent tous les statuts à destination de cette succursale. Les colis reçus nécessitent une réception enregistrée. Pour le personnel, `groupe=chauffeurs` ou `groupe=equipe` distingue les chauffeurs des autres membres. Les montants de `finances` sont ventilés par devise, toutes périodes confondues, hors annulations.
+
+Toutes les listes de courses acceptent `q` (nom, adresse ou numéro), `statut` (`en_attente`, `en_cours`, `termine`, `annulee`), `debut` et `fin` au format AAAA-MM-JJ. Les deux dates sont incluses. La période porte sur le départ prévu ou, à défaut, la création. Le tri suit les numéros de course décroissants.
+
+
 **Agences.** `GET /agences?page=1&q=...`, `GET /agences/{id}`, `POST /agences`, `PUT /agences/{id}` et `DELETE /agences/{id}` sont réservés à la plateforme. Fournir `nom`, `email`, `telephone`. Formules `starter`, `business`, `enterprise`. Statuts `actif`, `suspendu`, `ferme`. `PUT /agences/{id}/toggle-status` bascule l’état. Pour imposer un état connu, le mobile envoie `statut_enum` via la modification de l’agence. `GET /agence` et `PUT /agence/settings` concernent l’agence courante.
 
 **Abonnements.** `GET /abonnements` renvoie les plans. `GET /agences/{id}/abonnement` renvoie `agence`, `plan`, `expiration`, `expire`, `usage` et `historique`. Les quotas utilisateurs, véhicules et succursales sont partagés par toute l’agence. L’historique est masqué au responsable de succursale. La plateforme peut modifier `prix_mensuel`, `prix_annuel`, `max_utilisateurs`, `max_vehicules` et `max_succursales` via `PUT /abonnements/{id}`, changer la formule via `PUT /agences/{id}/update-plan` avec `plan_enum` et renouveler via `POST /agences/{id}/renouveler`. Reprendre exactement la formule, le tarif et l’expiration lus dans le résumé, y compris `null` si l’expiration est absente.
@@ -87,7 +113,7 @@ Le serveur contrôle les autorisations. Pour reproduire les menus du mobile, con
 
 **Succursales.** `POST /succursales` reçoit `nom`, `ville`, `adresse`, `telephone`, éventuellement `Idmanager` et le périmètre `Idagence`. L’agence ne se modifie pas sur une fiche existante. Pour choisir un responsable actif disponible, interroger `GET /succursales/responsables?Idagence=2&Idsuccursale=8`. La réponse est un tableau de comptes. Omettre la succursale à la création. `Idmanager: null` permet de retirer le responsable sur la fiche.
 
-**Comptes.** `GET /admin/users` admet `page`, `q`, `role_enum`, `est_actif`, `Idagence` et `Idsuccursale`. Pour créer, utiliser le chemin du rôle sous `/admin/users/` — `admin-agence`, `admin-succursale` ou `dispatcher`. Pour désigner le responsable dès la création, inclure `responsable` dans le corps de `POST /admin/users/admin-succursale`.
+**Comptes.** `GET /admin/users` admet `page`, `q`, `role_enum`, `est_actif`, `Idagence` et `Idsuccursale`. Pour créer, utiliser le chemin du rôle sous `/admin/users/` — `admin-agence`, `admin-succursale` ou `dispatcher`. Pour désigner le responsable dès la création, inclure `responsable` dans le corps de `POST /admin/users/admin-succursale`. La liste et la fiche renvoient `succursale.Idmanager` si le compte est rattaché à une succursale. Si cet identifiant correspond à `id`, retirer la responsabilité depuis la succursale avant tout changement de rôle, réaffectation, désactivation ou suppression.
 
 ```json
 {"name":"Amina","email":"amina@example.org","telephone":"0990000001","password":"SECRET_DE_TEST","password_confirmation":"SECRET_DE_TEST","Idagence":2,"Idsuccursale":8,"responsable":true}
@@ -115,7 +141,13 @@ Permis de 5 à 20 lettres majuscules ou chiffres et date future. Contrats `salar
 
 Plafonds passagers à la création — `moto` 1, `taxi` 4, `minibus` 15, `bus` 60. Pour `camion`, saisir les places de cabine. `Capacite` globale de 1 à 60. Propriétaire `chauffeur` avec `Idchauffeur` obligatoire, sinon `agence`. Les états du parc sont `disponible`, `en_mission`, `maintenance` et `hors_service`. Utiliser `GET /vehicules/disponibles` et `GET /chauffeurs/disponibles` avec `Idagence` et `Idsuccursale` pour l’affectation. Vérifier de nouveau les disponibilités après une transition de course.
 
-`PUT /vehicules/{id}/kilometrage` reçoit `kilometrage`, sans diminution. Exemple de saisie via `POST /vehicules/{id}/maintenances`.
+Le champ `kilometrage` est le dernier relevé réel. Ajouter `km_estimes` pour afficher une estimation. Chaque arrivée confirmée ajoute une seule fois la distance annoncée sur la course, avec repli sur la distance de l’itinéraire. Les courses déjà clôturées avant migration sont exclues.
+
+`PUT /vehicules/{id}/kilometrage` reçoit `kilometrage`, au moins égal au dernier relevé réel. Cette validation ou un relevé d’entretien remet `km_estimes` à zéro. Une simple modification du véhicule conservant le même relevé préserve l’estimation.
+
+Le contrôle horaire `php artisan vehicules:alertes` nécessite le planificateur Laravel actif (`php artisan schedule:work` en développement). Après `php artisan migrate`, les administrateurs actifs de l’agence et de la succursale concernée reçoivent une notification interne `vehicule` par alerte et par phase. Ouvrir la fiche via `resource_id`. Les alertes incluent les documents absents, expirés ou à renouveler dans les 30 jours et les entretiens à 500 km ou moins du seuil estimé. Pour un document, `IdAlertemaintenance` est une chaîne et `seuil_valeur` vaut null.
+
+Exemple de saisie via `POST /vehicules/{id}/maintenances`.
 
 ```json
 {"reference":"entretien-001","Type_Enum":"vidange","Date_maintenance":"2026-12-15","Kilometrage":12500,"prochain_km":17500,"CoutMaintenance":25000}
@@ -216,6 +248,8 @@ La capacité provient du véhicule ou des places prévues. Utiliser `POST /passa
 
 Tous les montants sont en centimes. `data.total` et `data.succursales[]` indiquent billets, rembourses, autres, depenses, especes (net), fond et theorique (fond + espèces nettes). Le détail contient aussi agents, modes (nets), impayes et session. Le journal compte les mouvements à leur date réelle. Pour les courses à billets, la part agence automatique est exclue des entrées. Les champs agence et chauffeur ventilent les courses clôturées ce jour en CDF. Les champs attendu et creances concernent les billets émis et non annulés du jour de départ confirmé, à défaut prévu, à défaut de création de la course. Les créances sont actualisées jusqu’à la clôture de la caisse.
 
+Pour parcourir les clôtures, utiliser `GET /finances/caisse/historique` avec le même périmètre et la même devise. Le paramètre `jour` est la borne supérieure incluse. Le résultat paginé dans `data` contient 15 clôtures par page, les plus récentes en premier. Les montants `compte` et `ecart` sont en centimes. Pour retrouver le bilan figé, ouvrir la journée avec la succursale et la devise de la ligne.
+
 `POST /finances/caisse` avec les mêmes paramètres et une succursale obligatoire. Ouverture pour aujourd’hui, clôture possible pour une journée ouverte. Transmettre le dernier solde théorique affiché avant clôture et justifier tout écart. Succès 200, périmètre interdit 403, saisie invalide 422, conflit de solde ou d’état 409.
 
 ```json
@@ -274,6 +308,8 @@ Pour le mode `manuel` fournir `prix`. La création renvoie `data.Idcolis`, `data
 <a id="finance"></a>
 ## 7. Caisse, commissions et paie
 
+Les journaux `GET /transactions-finances` et `GET /depenses` acceptent le paramètre facultatif `q` de 100 caractères maximum. La recherche porte sur le libellé, le nom ou numéro de course et, pour les recettes, la référence de paiement. Elle précède la pagination et conserve les restrictions d’accès. Le bilan et les exports restent indépendants de cette recherche.
+
 `GET /finances/rapport` agrège toutes les pages. Les journaux `GET /depenses` et `GET /transactions-finances` acceptent `page`. Filtres communs — `Idagence`, `Idsuccursale`, `devise`, `date` ou intervalle `du` / `au` inclus en heure de Lubumbashi. Exemple de réponse partielle.
 
 ```json
@@ -313,7 +349,7 @@ Les tickets de support sont indépendants des billets passagers. Les deux files 
 | `interne` | Chauffeur ou dispatcher pour ses propres demandes, administrateur de succursale pour sa succursale, administrateur d’agence pour son agence | Responsables locaux ou de l’agence |
 | `motoka` | Administrateurs d’agence ou de succursale dans leur périmètre. Le super administrateur consulte les demandes techniques des agences | Super administrateur uniquement |
 
-**Liste.** `GET /support?niveau=interne&statut=ouvert&page=1`. Recherche `q` par numéro, sujet ou catégorie. Envoyer explicitement `niveau` pour séparer les onglets. Sans ce filtre, la liste réunit les demandes visibles par le compte.
+**Liste.** `GET /support?niveau=interne&statut=ouvert&page=1`. Recherche `q` par numéro, sujet ou catégorie. Le filtre facultatif `priorite` accepte `basse`, `moyenne`, `haute` ou `urgente`. Envoyer explicitement `niveau` pour séparer les onglets. Sans ce filtre, la liste réunit les demandes visibles par le compte.
 
 **Création.** `POST /support` renvoie 201 et `data.IdTicketSupp`. Le serveur génère `numero_ticket` et impose `ouvert`. Le niveau par défaut est `interne`. Sujet et catégorie de 50 caractères maximum, message de 3 000 maximum. Priorités `basse`, `moyenne`, `haute`, `urgente`.
 
@@ -348,7 +384,7 @@ Toutes les routes requièrent une session. La boîte est filtrée par compte, r�
 
 | Requête | Réponse |
 |---|---|
-| `GET /notifications?page=1&non_lues=1` | Page Laravel de 20 lignes sous `data`, dernières en premier. Omettre `non_lues` pour tout voir |
+| `GET /notifications?page=1&non_lues=1` | Page Laravel de 20 lignes sous `data`, dernières en premier. Le filtre facultatif `type` accepte `course`, `colis`, `retrait`, `support`, `vehicule` ou `salaire` et se combine avec `non_lues` |
 | `GET /notifications/compteur` | `{"non_lues":3}` |
 | `POST /notifications/marquer-lue/{id}` | 204, répétable. Une notification hors périmètre retourne 404 |
 | `POST /notifications/tout-lire` | 204. Envoyer `{"jusqua":125}` avec le plus grand identifiant affiché pour préserver les nouvelles alertes |
@@ -497,6 +533,7 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | GET | `/api/documents/{type}/{id?}` | Session | `DocumentController@download` |
 | GET | `/api/finances/affectations` | Session | `ProfitController@options` |
 | GET | `/api/finances/caisse` | Session | `CashController@index` |
+| GET | `/api/finances/caisse/historique` | Session | `CashController@history` |
 | POST | `/api/finances/caisse` | Session | `CashController@change` |
 | GET | `/api/finances/rapport` | Session | `TransactionFinanceController@rapport` |
 | GET | `/api/finances/rentabilite` | Session | `ProfitController@index` |
@@ -521,6 +558,7 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | GET | `/api/passagers/{passager}` | Session | `PassagerController@show` |
 | PUT / PATCH | `/api/passagers/{passager}` | Session | `PassagerController@update` |
 | DELETE | `/api/passagers/{passager}` | Session | `PassagerController@destroy` |
+| POST | `/api/register-agence/code` | Public | `AgenceController@registrationCode` |
 | POST | `/api/register-agence` | Public | `AgenceController@registerFull` |
 | POST | `/api/shipping/webhooks/{provider}` | Prestataire | `WebhookController@handle` |
 | GET | `/api/succursales` | Session | `SuccursaleController@index` |

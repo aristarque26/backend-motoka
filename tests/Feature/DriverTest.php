@@ -117,6 +117,18 @@ class DriverTest extends TestCase
         $this->postJson("$uri/maintenances", $input)->assertForbidden();
     }
 
+    public function test_document_notifications_are_deduplicated(): void
+    {
+        $id = $this->vehicle();
+        \App\Models\Vehicule::whereKey($id)->update([
+            'visiteTech'=>today()->addDays(30), 'Date_Expir_Assurance'=>today()->subDay(),
+        ]);
+        $this->getJson("/api/vehicules/$id/alertes")->assertJsonCount(2, 'data');
+        $this->artisan('vehicules:alertes')->assertSuccessful();
+        $this->artisan('vehicules:alertes')->assertSuccessful();
+        $this->getJson('/api/notifications?type=vehicule')->assertJsonPath('total', 2);
+    }
+
     public function test_fleet(): void
     {
         $id = $this->vehicle();
@@ -350,6 +362,52 @@ class DriverTest extends TestCase
         $this->getJson('/api/chauffeur/salaires')->assertJsonCount(1,'data');
     }
 
+    public function test_paginated_histories(): void
+    {
+        $this->putJson('/api/admin/chauffeurs/'.$this->driver->id, $this->permit)->assertOk();
+        $trip = ['nomCourse' => 'Trajet', 'AdresseDepart' => 'A', 'AdresseArrive' => 'B',
+            'Idchauffeur' => $this->driver->fresh()->chauffeur->Idchauffeur, 'Idvehicule' => $this->vehicle(),
+            'PrixEstime' => 3000, 'LatitudeDepart' => 1, 'LongitudeDepart' => 2, 'LatitudeArrivee' => 3,
+            'LongitudeArrive' => 4, 'Distance_Km' => 25];
+        $course = $this->postJson('/api/courses', $this->stops + $trip)->assertCreated()->json('data.Idcource');
+        $db = \Illuminate\Support\Facades\DB::table('courses');
+        $row = (array) (clone $db)->where('Idcource', $course)->first();
+        unset($row['Idcource']);
+        for ($i = 1; $i < 1000; $i++) {
+            $row['nomCourse'] = 'Trajet '.$i;
+            $db->insert($row);
+        }
+        $base = '/api/succursales/'.$this->stops['Idsuccursale'];
+        $other = '/api/succursales/'.$this->stops['Idsuccursale_arrivee'];
+        $this->getJson("$base?rubrique=apercu")->assertOk()->assertJsonPath('departs.en_attente', 1000)->assertJsonMissingPath('courses');
+        $this->getJson("$base?rubrique=courses&taille=5")->assertOk()->assertJsonCount(5,'data')->assertJsonPath('total',1000);
+        $this->getJson("$base?rubrique=courses&taille=20&page=50")->assertJsonCount(20,'data')->assertJsonPath('data.19.Idcource',$course);
+        $this->getJson("$base?rubrique=courses&taille=1000")->assertUnprocessable();
+        $this->getJson("$base?rubrique=courses&q=Trajet%20999&statut=en_attente&debut=2000-01-01&fin=2099-01-01")->assertJsonPath('total',1);
+        $this->getJson("$base?rubrique=courses&sens=arrivee")->assertJsonPath('total',0);
+        $this->getJson("$other?rubrique=courses&sens=arrivee")->assertJsonPath('total',1000);
+        foreach (['colis','personnel','vehicules','recettes','depenses'] as $section) {
+            $this->getJson("$base?rubrique=$section&taille=5")->assertOk()->assertJsonStructure(['total','data']);
+        }
+        $driver = '/api/admin/chauffeurs/'.$this->driver->id;
+        $this->getJson("$driver/courses?taille=5")->assertJsonPath('total',1000);
+        $this->getJson("$driver/salaires?taille=5&periode=2026-01")->assertOk()->assertJsonPath('total',0);
+        $vehicle = '/api/vehicules/'.$trip['Idvehicule'];
+        $this->getJson("$vehicle?rubrique=courses&taille=5")->assertJsonPath('total',1000);
+        $this->getJson("$vehicle/maintenances?taille=5")->assertOk()->assertJsonStructure(['total','cout_total']);
+        $agency = '/api/agences/'.$this->admin->Idagence;
+        $this->getJson("$agency/abonnement?rubrique=historique&taille=5")->assertOk()->assertJsonStructure(['total','data']);
+        $this->actingAs(User::factory()->create(['role_enum'=>'adminSuccursale','est_actif'=>true,
+            'Idagence'=>$this->admin->Idagence,'Idsuccursale'=>$this->stops['Idsuccursale']]), 'sanctum');
+        $this->getJson("$other?rubrique=courses")->assertNotFound();
+        $this->getJson("$base?rubrique=apercu")->assertOk();
+        $this->getJson("$agency/abonnement?rubrique=historique")->assertForbidden();
+        $this->getJson("$agency?rubrique=courses")->assertForbidden();
+        $this->actingAs(User::factory()->create(['role_enum'=>'superAdmin','est_actif'=>true]), 'sanctum');
+        $this->getJson("$agency?rubrique=courses&taille=5")->assertJsonPath('total',1000);
+        $this->getJson("$agency?rubrique=administrateurs&taille=5")->assertOk()->assertJsonStructure(['total','data']);
+    }
+
     public function test_ticket_payment_allocations_refunds_and_retries(): void
     {
         $this->putJson('/api/admin/chauffeurs/'.$this->driver->id, $this->permit)->assertOk();
@@ -474,6 +532,10 @@ class DriverTest extends TestCase
         $this->putJson($url, ['statut_enum' => 'en_cours'])->assertOk();
         $this->deleteJson("$base/$id")->assertConflict();
         $this->putJson($url, ['statut_enum' => 'termine'])->assertOk();
+        $vehicleUrl = '/api/vehicules/'.$trip['Idvehicule'];
+        $this->assertDatabaseHas('vehicules', ['Idvehicule'=>$trip['Idvehicule'], 'km_estimes'=>25, 'kilometrage'=>10]);
+        $this->putJson("$vehicleUrl/kilometrage", ['kilometrage'=>30])->assertOk();
+        $this->assertDatabaseHas('vehicules', ['Idvehicule'=>$trip['Idvehicule'], 'km_estimes'=>0, 'kilometrage'=>30]);
         $this->assertDatabaseCount('transactions_finances', 1);
         $day = now('Africa/Lubumbashi')->toDateString();
         $this->getJson("/api/finances/caisse?jour=$day&devise=CDF")->assertOk()

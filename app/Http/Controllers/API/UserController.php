@@ -55,7 +55,7 @@ class UserController extends Controller
             'Idsuccursale' => 'nullable|integer|min:1',
             'est_actif' => 'nullable|boolean',
         ]);
-        $users = $this->accounts($request)->with(['agence:Idagence,nom', 'succursale:Idsuccursale,nom']);
+        $users = $this->accounts($request)->with(['agence:Idagence,nom', 'succursale:Idsuccursale,nom,Idmanager']);
         foreach (['role_enum', 'Idagence', 'Idsuccursale', 'est_actif'] as $key) {
             if (isset($filters[$key])) {
                 $users->where($key, $filters[$key]);
@@ -72,7 +72,7 @@ class UserController extends Controller
 
     public function show(Request $request, int $id)
     {
-        return $this->accounts($request)->with(['agence:Idagence,nom', 'succursale:Idsuccursale,nom'])->findOrFail($id);
+        return $this->accounts($request)->with(['agence:Idagence,nom', 'succursale:Idsuccursale,nom,Idmanager'])->findOrFail($id);
     }
 
     public function storeAdminAgence(Request $request)

@@ -61,9 +61,13 @@ class TicketSupportController extends Controller
     public function index(Request $request)
     {
         $query = $this->scope($request->user());
-        $request->validate(['niveau'=>'nullable|in:interne,motoka','q'=>'nullable|string|max:100','statut'=>'nullable|in:ouvert,en_cours,resolu,ferme']);
+        $request->validate(['niveau'=>'nullable|in:interne,motoka','q'=>'nullable|string|max:100','priorite'=>'nullable|in:basse,moyenne,haute,urgente',
+            'statut'=>'nullable|in:ouvert,en_cours,resolu,ferme']);
         if ($request->filled('niveau')) {
             $query->where('niveau', $request->niveau);
+        }
+        if ($request->filled('priorite')) {
+            $query->where('priorite_ENUM', $request->input('priorite'));
         }
         if ($request->filled('statut')) {
             $query->where('statut_ENUM', $request->statut);

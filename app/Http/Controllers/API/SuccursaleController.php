@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\API;
 
+use App\Services\RecordHistory;
+
 use App\Http\Controllers\Controller;
 use App\Models\Succursale;
 use App\Models\User;
@@ -63,9 +65,67 @@ class SuccursaleController extends Controller
         }
     }
 
+    private function dashboard(Request $request, Succursale $branch)
+    {
+        $request->validate(['rubrique'=>'in:apercu,courses,personnel,vehicules,colis,recettes,depenses',
+            'sens'=>'nullable|in:depart,arrivee', 'groupe'=>'nullable|in:chauffeurs,equipe']);
+        $base = fn ($table, $column = 'Idsuccursale') => DB::table($table)
+            ->where('Idagence', $branch->Idagence)->where($column, $branch->getKey());
+        $arrival = $request->sens === 'arrivee';
+        $sent = $base('colis')->whereIn('statut_enum', ['en_transit','livre','recupere']);
+        $received = $base('colis', 'Idsuccursale_reception')->whereNotNull('recu_le');
+        $people = $base('users')->whereNotIn('role_enum', ['superAdmin','client']);
+        switch ($request->rubrique) {
+            case 'courses':
+                return RecordHistory::courses($request, $base('courses', $arrival ? 'Idsuccursale_arrivee' : 'Idsuccursale'));
+            case 'recettes':
+                return RecordHistory::page($request, $base('transactions_finances')->whereNull('annule_le')
+                    ->select('IdTransactionFinance as id','Date_Paiement as jour','Type_Transaction_Enum as categorie','montant','devise')
+                    ->latest('Date_Paiement')->latest('IdTransactionFinance'));
+            case 'depenses':
+                return RecordHistory::page($request, $base('depenses')->whereNull('annule_le')
+                    ->select('IdDepense as id','Date_Depense as jour','typeDepense_ENUM as categorie','Montant as montant','devise')
+                    ->latest('Date_Depense')->latest('IdDepense'));
+            case 'vehicules':
+                return RecordHistory::page($request, $base('vehicules')->select('Idvehicule','immatriculation','statut_enum','marque')->latest('Idvehicule'));
+            case 'personnel':
+                if ($request->filled('groupe')) {
+                    $people->where('role_enum', $request->groupe === 'chauffeurs' ? '=' : '!=', 'chauffeur');
+                }
+                return RecordHistory::page($request, $people->select('id','name','prenom','role_enum')->latest('id'));
+            case 'colis':
+                return RecordHistory::page($request, ($arrival ? $received : $sent)
+                    ->select('Idcolis','CodeColis','statut_enum','recu_le')->latest('Idcolis'));
+        }
+        $branch->load('agence:Idagence,nom', 'manager:id,name,Idagence');
+        $this->filterManager($branch);
+        $branch->departs = $base('courses')->groupBy('statut_enum')
+            ->selectRaw('statut_enum, count(*) as nombre')->pluck('nombre', 'statut_enum');
+        $branch->arrivees = $base('courses','Idsuccursale_arrivee')->count();
+        $branch->chauffeurs_count = (clone $people)->where('role_enum','chauffeur')->count();
+        $branch->personnel_count = $people->count();
+        $branch->vehicules_count = $base('vehicules')->count();
+        $branch->expedies = $sent->count();
+        $branch->recus = $received->count();
+        $balances = [];
+        foreach (['recettes'=>['transactions_finances','montant'], 'depenses'=>['depenses','Montant']] as $key => [$table,$amount]) {
+            $rows = $base($table)->whereNull('annule_le')->groupBy('devise')
+                ->selectRaw("devise, SUM(ROUND($amount * 100)) AS cents")->get();
+            foreach ($rows as $row) {
+                $currency = $row->devise ?: 'CDF';
+                $balances[$currency][$key] = ($balances[$currency][$key] ?? 0) + $row->cents / 100;
+            }
+        }
+        $branch->finances = $balances;
+        return $branch;
+    }
+
     public function show(Request $request, $id)
     {
         $branch = $this->scope($request)->findOrFail($id);
+        if ($request->filled('rubrique')) {
+            return $this->dashboard($request, $branch);
+        }
         $branch->load([
             'agence:Idagence,nom', 'manager:id,name,Idagence',
             'users' => fn ($q) => $q->where('Idagence', $branch->Idagence)

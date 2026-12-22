@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\API;
 
+use App\Services\RecordHistory;
+
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Models\Chauffeur;
@@ -203,6 +205,15 @@ class ChauffeurController extends Controller
     public function courses(Request $request, int $id)
     {
         $account = $this->account($request, $id);
+        if ($request->has('taille')) {
+            $query = \Illuminate\Support\Facades\DB::table('courses')->where('Idagence', $account->Idagence)
+                ->where('Idchauffeur', $account->chauffeur?->getKey() ?? 0);
+            if ($request->user()->role_enum === 'adminSuccursale') {
+                $branch = $request->user()->Idsuccursale ?: 0;
+                $query->where(fn ($q) => $q->where('Idsuccursale', $branch)->orWhere('Idsuccursale_arrivee', $branch));
+            }
+            return RecordHistory::courses($request, $query);
+        }
         return ['data' => $account->chauffeur?->courses()->where('Idagence', $account->Idagence)
             ->latest('Idcource')->get() ?? []];
     }

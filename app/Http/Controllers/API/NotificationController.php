@@ -18,8 +18,9 @@ class NotificationController extends Controller
 
     public function index(Request $request)
     {
-        $request->validate(['page'=>'integer|min:1','non_lues'=>'boolean']);
+        $request->validate(['page'=>'integer|min:1','non_lues'=>'boolean','type'=>'nullable|in:course,colis,retrait,support,salaire,vehicule']);
         return $this->inbox($request)->when($request->boolean('non_lues'), fn ($q) => $q->whereNull('lu_le'))
+            ->when($request->filled('type'), fn ($q) => $q->where('type', $request->input('type')))
             ->latest('IdNotification')->paginate(20, ['IdNotification','type','resource_id','titre','message','created_at','lu_le'])
             ->through(function ($row) {
                 $row->isRead = $row->lu_le !== null;

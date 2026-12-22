@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\API;
 
+use App\Services\RecordHistory;
+
 use App\Http\Controllers\Controller;
 use App\Services\Inbox;
 use App\Models\Chauffeur;
@@ -27,10 +29,22 @@ class SalaireChauffeurController extends Controller
         return $query->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
     }
 
-    private function history(User $account, bool $paidOnly = false): array
+    private function history(Request $request, User $account, bool $paidOnly = false)
     {
         $driver = $account->chauffeur;
         abort_if($driver && $driver->Idagence !== $account->Idagence, 403);
+        if ($request->has('taille')) {
+            $request->validate(['etat'=>'nullable|in:paid,pending', 'periode'=>'nullable|date_format:Y-m']);
+            $query = \App\Models\SalaireChauffeur::where('Idchauffeur', $driver?->getKey() ?? 0)
+                ->with('depense:IdDepense,IdSalaireChauffeur')->orderByDesc('Annee')->orderByDesc('Mois')->latest('IdSalaireChauffeur');
+            if ($paidOnly || $request->etat === 'paid') $query->where('Statut_Salaire_ENUM','paye');
+            if ($request->etat === 'pending') $query->where('Statut_Salaire_ENUM','!=','paye');
+            if ($request->filled('periode')) {
+                [$year,$month] = explode('-', $request->periode);
+                $query->where('Annee', (int) $year)->where('Mois', (int) $month);
+            }
+            return RecordHistory::page($request, $query);
+        }
         return ['data' => $driver?->salaires()->with('depense:IdDepense,IdSalaireChauffeur')
             ->when($paidOnly, fn ($q) => $q->where('Statut_Salaire_ENUM', 'paye'))
             ->orderByDesc('Annee')->orderByDesc('Mois')->get() ?? []];
@@ -38,13 +52,13 @@ class SalaireChauffeurController extends Controller
 
     public function index(Request $request, int $id)
     {
-        return $this->history($this->employee($request, $id));
+        return $this->history($request, $this->employee($request, $id));
     }
 
     public function mine(Request $request)
     {
         abort_unless($request->user()->role_enum === 'chauffeur', 403);
-        return $this->history($request->user(), true);
+        return $this->history($request, $request->user(), true);
     }
 
     private function driver(User $account): Chauffeur

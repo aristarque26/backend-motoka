@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\API;
 
+use App\Services\RecordHistory;
+
 use App\Http\Controllers\Controller;
 use App\Models\Abonnement;
 use App\Models\Agence;
@@ -48,6 +50,11 @@ class AbonnementController extends Controller
             (in_array($user->role_enum, ['adminAgence', 'adminSuccursale'], true) && (int) $user->Idagence === $id), 403);
 
         $agency = Agence::findOrFail($id);
+        if ($request->rubrique === 'historique') {
+            abort_if($user->role_enum === 'adminSuccursale', 403);
+            return RecordHistory::page($request, DB::table('historique_abonnements')->where('Idagence', $id)
+                ->select('id','action','plan','expiration','tarif','devise','created_at')->latest('id'));
+        }
         $expiry = $agency->ExpirationDate;
         return [
             'agence' => $agency->only(['Idagence', 'nom', 'statut_enum']),

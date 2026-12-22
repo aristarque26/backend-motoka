@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\API;
 
+use App\Services\RecordHistory;
+
 use App\Http\Controllers\Controller;
 use App\Models\Vehicule;
 use App\Http\Resources\VehiculeResource;
@@ -77,6 +79,9 @@ class VehiculeController extends Controller
             $data['Idchauffeur'] = null;
         }
         if ($vehicle) {
+            if (isset($data['kilometrage']) && $data['kilometrage'] > $vehicle->kilometrage) {
+                $data['km_estimes'] = 0;
+            }
             abort_if(($data['kilometrage'] ?? $vehicle->kilometrage) < $vehicle->kilometrage, 422, 'Kilométrage inférieur au relevé actuel.');
             abort_if(($data['statut_enum'] ?? '') === 'en_mission' && $vehicle->statut_enum !== 'en_mission',
                 409, 'Une course doit démarrer pour passer en mission.');
@@ -102,6 +107,12 @@ class VehiculeController extends Controller
     public function show(Request $request, Vehicule $vehicule)
     {
         $this->checkAccess($request, $vehicule);
+        if ($request->rubrique === 'courses') {
+            return RecordHistory::courses($request, DB::table('courses')->where('Idagence', $vehicule->Idagence)
+                ->where('Idvehicule', $vehicule->getKey())->when($request->user()->role_enum === 'adminSuccursale',
+                    fn ($q) => $q->where(fn ($sub) => $sub->where('Idsuccursale', $request->user()->Idsuccursale)
+                        ->orWhere('Idsuccursale_arrivee', $request->user()->Idsuccursale))));
+        }
         return new VehiculeResource($vehicule->load('agence', 'succursale', 'proprietaire:Idchauffeur,nomChauffeur'));
     }
 
@@ -156,7 +167,7 @@ class VehiculeController extends Controller
                 422, 'Un entretien plus récent est déjà enregistré.');
 
             $entry = $vehicle->maintenances()->create($data);
-            $vehicle->update(['kilometrage' => $data['Kilometrage']]);
+            $vehicle->update(['kilometrage' => $data['Kilometrage'], 'km_estimes' => 0]);
             if ($data['CoutMaintenance'] > 0) {
                 $entry->depense()->create([
                     'Libelle' => mb_substr($data['Type_Enum'].' · '.$vehicle->immatriculation, 0, 50),
@@ -172,30 +183,17 @@ class VehiculeController extends Controller
     public function maintenances(Request $request, Vehicule $vehicule)
     {
         $this->checkAccess($request, $vehicule);
+        if ($request->has('taille')) {
+            $query = $vehicule->maintenances()->with('depense')->latest('Date_maintenance')->latest('IdMaintenance');
+            return RecordHistory::page($request, $query)->toArray() + ['cout_total'=>$vehicule->maintenances()->sum('CoutMaintenance')];
+        }
         return ['data' => $vehicule->maintenances()->with('depense')->latest('Date_maintenance')->latest('IdMaintenance')->get()];
     }
 
     public function alertes(Request $request, Vehicule $vehicule)
     {
         $this->checkAccess($request, $vehicule);
-        $alerts = $vehicule->alertesMaintenance()->latest('IdAlertemaintenance')->get()->toArray();
-        // Calcul à la lecture pour que tout nouveau relevé ou entretien actualise les rappels.
-        $latest = $vehicule->maintenances()->latest('Date_maintenance')->latest('IdMaintenance')->get()->unique('Type_Enum');
-        foreach ($latest as $entry) {
-            if (!$entry->prochain_km) {
-                continue;
-            }
-            $remaining = $entry->prochain_km - $vehicule->kilometrage;
-            if ($remaining <= 500) {
-                $alerts[] = [
-                    'IdAlertemaintenance' => -$entry->IdMaintenance, 'Idvehicule' => $vehicule->getKey(),
-                    'type_alerte' => $entry->Type_Enum, 'seuil_valeur' => $entry->prochain_km,
-                    'message' => $remaining > 0 ? "Entretien dans $remaining km" : 'Entretien à effectuer',
-                    'date_alerte' => null,
-                ];
-            }
-        }
-        return ['data' => $alerts];
+        return ['data' => \App\Services\VehicleAlerts::items($vehicule)];
     }
 
     public function getDisponibles(Request $request)
@@ -260,7 +258,7 @@ class VehiculeController extends Controller
         return DB::transaction(function () use ($request, $vehicule) {
             $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
             $this->checkAccess($request, $vehicle, true);
-            $vehicle->update($request->validate(['kilometrage' => 'required|integer|min:'.$vehicle->kilometrage]));
+            $vehicle->update($request->validate(['kilometrage' => 'required|integer|min:'.$vehicle->kilometrage]) + ['km_estimes'=>0]);
             return new VehiculeResource($vehicle);
         });
     }

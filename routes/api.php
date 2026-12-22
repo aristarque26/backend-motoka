@@ -30,7 +30,8 @@ Route::get('/test', function () {
 });
 
 Route::post('/login', [AuthController::class, 'login']);
-Route::post('/register-agence', [AgenceController::class, 'registerFull']);
+Route::post('/register-agence/code', [AgenceController::class, 'registrationCode'])->middleware('throttle:6,10');
+Route::post('/register-agence', [AgenceController::class, 'registerFull'])->middleware('throttle:12,10');
 
 // =============================================
 // ROUTES PROTÉGÉES
@@ -154,6 +155,7 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::post('/documents/logo/{id}', [\App\Http\Controllers\API\DocumentController::class, 'logo'])->whereNumber('id');
     Route::get('/documents/{type}/{id?}', [\App\Http\Controllers\API\DocumentController::class, 'download'])->whereNumber('id');
     Route::get('/finances/caisse', [\App\Http\Controllers\API\CashController::class, 'index']);
+    Route::get('/finances/caisse/historique', [\App\Http\Controllers\API\CashController::class, 'history']);
     Route::post('/finances/caisse', [\App\Http\Controllers\API\CashController::class, 'change']);
     Route::get('/finances/affectations', [\App\Http\Controllers\API\ProfitController::class, 'options']);
     Route::get('/finances/rentabilite', [\App\Http\Controllers\API\ProfitController::class, 'index']);

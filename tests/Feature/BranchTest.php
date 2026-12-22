@@ -49,6 +49,11 @@ class BranchTest extends TestCase
         $doc = "/api/documents/caisse?jour=$day&devise=CDF&Idsuccursale=$branch";
         $this->getJson($doc)->assertStatus(409);
         $this->postJson($url,$close+['motif'=>'Monnaie manquante'])->assertOk();
+        $history = "$url/historique?jour=$day&devise=CDF&Idsuccursale=$branch";
+        $this->getJson($history)->assertOk()->assertJsonPath('data.data.0.ecart', -50)
+            ->assertJsonPath('data.data.0.compte', 11000)->assertJsonMissingPath('data.data.0.bilan');
+        $this->getJson("$url/historique?jour=$day&devise=USD")->assertJsonCount(0, 'data.data');
+        $this->getJson("$url/historique?jour=$day&devise=CDF&Idsuccursale=$other")->assertJsonCount(0, 'data.data');
         $this->getJson($doc)->assertOk();
         $file = tempnam(sys_get_temp_dir(), 'cash');
         try {
@@ -65,6 +70,8 @@ class BranchTest extends TestCase
         $this->getJson("$url?jour=$day&devise=CDF")->assertJsonCount(1,'data.succursales')
             ->assertJsonPath('data.succursales.0.session.ecart',-50);
         $this->getJson("$url?jour=$day&devise=CDF&Idsuccursale=$other")->assertForbidden();
+        $this->getJson("$url/historique?jour=$day&devise=CDF&Idsuccursale=$other")->assertForbidden();
+        $this->getJson("$url/historique?jour=$day&devise=CDF")->assertJsonCount(1, 'data.data');
         $this->postJson('/api/transactions-finances',['Date_Paiement'=>$day,'description'=>'Test',
             'reference_saisie'=>'closed']+$entry)->assertConflict();
         $this->postJson($url,['devise'=>'USD']+$open)->assertOk();
@@ -141,6 +148,12 @@ class BranchTest extends TestCase
         $this->actingAs($root, 'sanctum');
         $this->getJson($url)->assertJsonPath('total', 0);
         $this->actingAs($admin, 'sanctum');
+        $this->getJson("$url?type=support&non_lues=1")->assertJsonPath('total', 1);
+        $this->getJson("$url?type=course")->assertJsonPath('total', 0);
+        $this->getJson("$url?type=inconnu")->assertUnprocessable();
+        $this->getJson('/api/support?priorite=haute&statut=ouvert')->assertJsonPath('total', 1);
+        $this->getJson('/api/support?priorite=basse')->assertJsonPath('total', 0);
+        $this->getJson('/api/support?priorite=inconnue')->assertUnprocessable();
         $first = $this->getJson($url)->assertJsonPath('data.0.resource_id', $ticket)
             ->assertJsonPath('data.0.isRead', false)->assertDontSee('Message privé')->json('data.0.IdNotification');
         $this->actingAs($driver, 'sanctum');
@@ -271,6 +284,10 @@ class BranchTest extends TestCase
         $this->postJson($income, ['montant' => 999] + $entry)->assertConflict();
         $eid = $this->postJson($expenses, $expense)->assertCreated()->json('data.IdDepense');
         $this->getJson("$expenses/$eid")->assertJsonPath('data.Libelle', 'Frais');
+        $this->getJson("$expenses?page=1&q=Frais")->assertJsonPath('data.total', 1);
+        $this->getJson("$income?page=1&q=Guichet")->assertJsonPath('data.total', 1);
+        $this->getJson("$income?page=1&q=Guichet&Idagence=".$this->other)->assertJsonPath('data.total', 0);
+        $this->getJson("$income?page=1&q=absent")->assertJsonPath('data.total', 0);
         $this->getJson("$income?page=1")->assertJsonPath('data.total', 1);
         $this->postJson($income, ['reference_saisie' => 'income2', 'devise' => 'USD', 'Idsuccursale' => null] + $entry)->assertCreated();
         $this->getJson("$report?du=2026-01-10&au=2026-01-10")->assertJsonPath('data.CDF.solde', 180.25)
@@ -349,6 +366,8 @@ class BranchTest extends TestCase
         $this->getJson('/api/succursales/responsables?Idagence='.$this->agency)->assertOk()->assertJsonPath('0.id', $manager->id);
         $id = $this->postJson('/api/succursales', $this->fields + ['Idmanager' => $manager->id])->assertCreated()->json('Idsuccursale');
         $this->assertSame($id, $manager->refresh()->Idsuccursale);
+        $this->getJson("/api/admin/users/{$manager->id}")->assertOk()
+            ->assertJsonPath('succursale.Idmanager', $manager->id);
         $other = Succursale::create($this->fields + ['Idagence' => $this->agency])->getKey();
         $this->putJson("/api/succursales/$other", ['Idmanager' => $manager->id])->assertUnprocessable();
         $this->deleteJson("/api/succursales/$id")->assertConflict();

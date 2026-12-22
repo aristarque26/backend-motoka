@@ -144,3 +144,11 @@ Dans **Finances → Bilan → Analyser la rentabilité**, appliquer les filtres 
 Les charges communes ne sont pas ventilées arbitrairement. Elles figurent dans « Non affecté » et dans le résultat global. Les litres renseignés indiquent les achats documentés. Le module ne mesure pas la consommation réelle du moteur. Les dates sont celles des écritures. Retirer le filtre de dates pour suivre un trajet dont les frais et les recettes couvrent plusieurs jours.
 
 Déployer `php artisan migrate` pour créer les affectations facultatives dans `depenses`. Le démarrage de Laravel neutralise les espaces émis pendant l’enregistrement des fournisseurs afin de préserver les signatures binaires PDF et XLSX.
+
+## Inscription autonome
+
+Le parcours public vérifie l’e-mail de l’administrateur avant de créer l’agence et le compte dans une transaction. La formule Starter doit exister dans `abonnements`. Le seeder `php artisan db:seed --class=AbonnementSeeder` initialise les offres manquantes. Aucune migration supplémentaire pour ce parcours.
+
+Utiliser un cache persistant partagé entre les instances pour les codes, les verrous et la limitation des tentatives. L’envoi est synchrone. Avec `MAIL_MAILER=log` en développement, consulter le journal Laravel pour le code de test. En production, configurer un transport d’envoi réel et l’adresse d’expédition. Garder les journaux de développement privés.
+
+Consulter la [documentation API](documentation.md) pour les deux requêtes d’inscription et les champs attendus.

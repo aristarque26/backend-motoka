@@ -11,6 +11,12 @@ class Depense extends Model
 
     protected static function booted(): void
     {
+        static::saved(function (self $entry) {
+            if (!$entry->Idsuccursale || !$entry->Date_Depense) return;
+            \App\Services\MonthlyBudget::refresh(['Idagence'=>$entry->Idagence,'Idsuccursale'=>$entry->Idsuccursale,
+                'devise'=>$entry->devise ?? 'CDF','mois'=>$entry->Date_Depense->copy()->setTimezone('Africa/Lubumbashi')->format('Y-m')]);
+        });
+        static::saved(fn (self $entry) => \App\Services\FinanceControl::entry($entry));
         static::saving(function (self $entry) {
             CashDay::guardEntry($entry->Idsuccursale, $entry->devise ?? 'CDF', $entry->Date_Depense);
         });

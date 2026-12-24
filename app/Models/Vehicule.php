@@ -37,6 +37,7 @@ class Vehicule extends Model
     ];
 
     protected $casts = [
+        'plan_sieges' => 'array',
         'annee' => 'datetime',
         'Date_Expir_Assurance' => 'datetime',
         'visiteTech' => 'datetime',

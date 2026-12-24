@@ -14,7 +14,7 @@ class Inbox
     {
         // La remise reste à faire même si le destinataire vient de confirmer le trajet.
         $rows = $users->where('est_actif', true)
-            ->when($type !== 'colis', fn ($q) => $q->where('id', '!=', auth()->id()))
+            ->when(!in_array($type,['colis','budget'],true) && auth()->user() instanceof User, fn ($q) => $q->where('id', '!=', auth()->id()))
             ->get(['id', 'role_enum', 'Idagence', 'Idsuccursale'])
             ->map(fn ($user) => [
                 'user_id'=>$user->id, 'role_enum'=>$user->role_enum,
@@ -34,6 +34,28 @@ class Inbox
                 ->whereIn('Idsuccursale', array_filter($branches))));
     }
 
+    public static function subscriptions(): void
+    {
+        $today = now('Africa/Lubumbashi')->startOfDay();
+        \App\Models\Agence::where('statut_enum','actif')
+            ->whereBetween('ExpirationDate', [$today->toDateString(), $today->copy()->addDays(7)->endOfDay()->toDateTimeString()])
+            ->chunkById(100, function ($agencies) use ($today) {
+                foreach ($agencies as $agency) {
+                    $date = $agency->ExpirationDate->toDateString();
+                    $urgent = $date <= $today->copy()->addDay()->toDateString();
+                    foreach (self::managers($agency->getKey(), [])->where('est_actif',true)->get() as $user) {
+                        DB::table('inbox')->insertOrIgnore([
+                            'alerte_unique'=>hash('sha256', "plan-{$user->id}-{$agency->Idagence}-$date-".(int)$urgent),
+                            'user_id'=>$user->id, 'role_enum'=>$user->role_enum, 'Idagence'=>$user->Idagence,
+                            'Idsuccursale'=>$user->Idsuccursale, 'type'=>'abonnement', 'resource_id'=>$agency->getKey(),
+                            'titre'=>'Échéance de votre abonnement', 'message'=>'Renouvellement à prévoir le '.$agency->ExpirationDate->format('d/m/Y'),
+                            'created_at'=>now(),
+                        ]);
+                    }
+                }
+            }, 'Idagence');
+    }
+
     public static function vehicle(\App\Models\Vehicule $vehicle, array $alert): void
     {
         $admins = self::managers($vehicle->Idagence, [$vehicle->Idsuccursale])->where('est_actif', true)->get();
@@ -48,6 +70,13 @@ class Inbox
                 'message'=>mb_substr($alert['type_alerte'].' · '.$alert['message'], 0, 255), 'created_at'=>now(),
             ]);
         }
+    }
+
+    public static function counter(Course $course, int $id, bool $cancelled = false): void
+    {
+        self::send(self::managers($course->Idagence, [$course->Idsuccursale]), 'course', $course->getKey(),
+            $cancelled ? 'Réservation annulée' : 'Paiement attendu au guichet',
+            'Réservation #'.$id.' · '.$course->nomCourse);
     }
 
     public static function assignment(Course $course): void
@@ -75,6 +104,47 @@ class Inbox
                 ->where('Idsuccursale', $course->Idsuccursale_arrivee);
             self::send($users, 'colis', $course->getKey(), 'Colis à remettre', $course->nomCourse.' · '.$count.' colis');
         }
+    }
+
+    public static function approval($agency,$id,$agent,$title,$currency): void
+    {
+        $users = User::where('Idagence',$agency);
+        if ($agent) $users->whereKey($agent);
+        else $users->where('role_enum','adminAgence');
+        self::send($users,'controle',$id,$title,"Demande #$id · $currency");
+    }
+
+    public static function overdue(object $row,string $day): void
+    {
+        $users = self::managers($row->agence,[$row->branche])->where('est_actif',true)->get();
+        foreach ($users as $user) {
+            DB::table('inbox')->insertOrIgnore(['user_id'=>$user->id,'role_enum'=>$user->role_enum,
+                'Idagence'=>$user->Idagence,'Idsuccursale'=>$user->Idsuccursale,'type'=>'echeance',
+                'resource_id'=>$row->branche,'titre'=>'Échéances en retard',
+                'message'=>"$row->nombre échéance(s) · Succursale #$row->branche · $row->devise",
+                'alerte_unique'=>hash('sha256',"retard-$day-$row->branche-$row->devise-$user->id"),'created_at'=>now()]);
+        }
+    }
+
+    public static function budget(object $budget, string $details): void
+    {
+        self::send(self::managers($budget->Idagence,[$budget->Idsuccursale]),'budget',$budget->id,
+            'Seuil budgétaire atteint', "Succursale #{$budget->Idsuccursale} · {$budget->mois} · {$budget->devise} · ".$details);
+    }
+
+    public static function transfer(object $row): void
+    {
+        $title = match ($row->etat) {
+            'demande'=>'Reversement demandé',
+            'envoye'=>'Transfert à réceptionner',
+            'recu'=>'Réception confirmée',
+            'annule'=>'Demande annulée',
+            'refuse'=>'Transfert refusé · retour attendu',
+            'retourne'=>'Retour des espèces confirmé',
+        };
+        $branch = $row->etat === 'envoye' ? $row->destination : $row->origine;
+        self::send(self::managers($row->Idagence,[$branch]),'transfert',$row->id,$title,
+            'Transfert #'.$row->id.' · '.$row->devise.' · Consultez la caisse.');
     }
 
     public static function collected(int $agency, ?int $origin, string $code, int $id): void

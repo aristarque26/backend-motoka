@@ -121,9 +121,47 @@ class VehiculeController extends Controller
         return DB::transaction(function () use ($request, $vehicule) {
             $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
             $this->checkAccess($request, $vehicle, true);
-            $vehicle->update($this->fields($request, $vehicle));
+            $vehicle->fill($this->fields($request, $vehicle));
+            if ($vehicle->isDirty(['CapacitePassagers','Capacite'])) {
+                $this->checkSeats($vehicle, $vehicle->plan_sieges['bloques'] ?? []);
+            }
+            $vehicle->save();
             return new VehiculeResource($vehicle);
         });
+    }
+
+    private function checkSeats(Vehicule $vehicle, array $blocked): void
+    {
+        $limit = (int) ($vehicle->CapacitePassagers ?? $vehicle->Capacite);
+        abort_if($blocked && max($blocked) > $limit, 422, 'Un siège bloqué dépasse la capacité du véhicule.');
+        foreach ($vehicle->courses()->whereIn('statut_enum',['en_attente','en_cours'])->lockForUpdate()->get() as $trip) {
+            abort_if($trip->statut_enum === 'en_cours', 409, 'Attendez la fin de la course avant de modifier les places.');
+            \App\Models\Passager::expireDue($trip->getKey());
+            $rows = $trip->passagers()->whereNull('annule_le')->lockForUpdate()->get(['sieges','nombre_sieges']);
+            $used = $rows->flatMap(fn ($p) => $p->sieges ?? []);
+            abort_if($used->intersect($blocked)->isNotEmpty() || $used->max() > $limit ||
+                $rows->sum('nombre_sieges') > $limit - count($blocked), 409,
+                'Ce plan est incompatible avec les réservations de la course #'.$trip->getKey().'.');
+        }
+    }
+
+    public function seatPlan(Request $request, Vehicule $vehicule)
+    {
+        $this->checkAccess($request, $vehicule, true);
+        $plan = $request->validate([
+            'disposition'=>'required|in:1+1,1+2,2+1,2+2,2+3',
+            'bloques'=>'present|array|list|max:10000', 'bloques.*'=>'integer|min:1|distinct',
+        ]);
+        $plan['bloques'] = array_map('intval', $plan['bloques']);
+        sort($plan['bloques']);
+        return DB::transaction(function () use ($request, $vehicule, $plan) {
+            $vehicle = Vehicule::lockForUpdate()->findOrFail($vehicule->getKey());
+            $this->checkAccess($request, $vehicle, true);
+            $this->checkSeats($vehicle, $plan['bloques']);
+            $vehicle->plan_sieges = $plan;
+            $vehicle->save();
+            return new VehiculeResource($vehicle);
+        }, 3);
     }
 
     public function destroy(Request $request, Vehicule $vehicule)

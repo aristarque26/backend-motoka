@@ -32,9 +32,11 @@ class Agence extends Model
         'IdAbonnement'
     ];
 
-    protected $hidden = ['password'];
+    protected $hidden = ['password','documents_commerciaux','conditions_vente'];
 
     protected $casts = [
+        'conditions_vente'=>'array',
+        'documents_commerciaux'=>'array',
         'ExpirationDate' => 'datetime',
         'config_prix_km' => 'decimal:2',
         'config_frais_adhesion' => 'decimal:2',

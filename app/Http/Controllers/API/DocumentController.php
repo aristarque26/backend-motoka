@@ -15,12 +15,66 @@ class DocumentController extends Controller
 {
     private const ZONE = 'Africa/Lubumbashi';
 
+    private function identityData(Agence $agency): array
+    {
+        $id = $agency->getKey();
+        $path = "document-logos/$id.png";
+        $disk = Storage::disk('local');
+        $png = $disk->exists($path) ? $disk->get($path) : null;
+        $color = preg_match('/^#[0-9a-f]{6}$/iD',$agency->couleur_primaire ?? '')
+            ? strtoupper($agency->couleur_primaire) : '#3B82F6';
+        return ['Idagence'=>$id,'nom'=>$agency->nom,'couleur_primaire'=>$color,
+            'logo'=>$png ? 'data:image/png;base64,'.base64_encode($png) : null,
+            'version'=>hash('sha256',$id.'|'.$color.'|'.$png)];
+    }
+
+    public function identity(Request $r,int $id)
+    {
+        $user = $r->user();
+        abort_unless($user->role_enum==='superAdmin' || ($user->Idagence==$id &&
+            in_array($user->role_enum,['adminAgence','adminSuccursale','dispatcher','chauffeur'],true)),403);
+        return response()->json(['data'=>$this->identityData(Agence::findOrFail($id))])
+            ->header('Cache-Control','private, no-store');
+    }
+
+    public function saveIdentity(Request $r,int $id)
+    {
+        $user = $r->user();
+        abort_unless($user->role_enum==='superAdmin' ||
+            ($user->role_enum==='adminAgence' && $user->Idagence==$id),403);
+        $r->validate(['couleur_primaire'=>['required','string','regex:/^#[0-9a-f]{6}$/iD'],
+            'version'=>'required|string|size:64','retirer_logo'=>'sometimes|boolean']);
+        abort_if($r->boolean('retirer_logo') && $r->hasFile('logo'),422,'Choisissez une seule action pour le logo.');
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($r,$id) {
+            $agency = Agence::lockForUpdate()->findOrFail($id);
+            abort_if($this->identityData($agency)['version'] !== $r->version,409,
+                'Identité modifiée depuis un autre appareil. Rechargez avant de réessayer.');
+            $agency->couleur_primaire = strtoupper($r->couleur_primaire);
+            $agency->save();
+            if ($r->hasFile('logo')) $this->storeLogo($r,$id);
+            if ($r->boolean('retirer_logo')) {
+                $disk = Storage::disk('local');
+                $path = "document-logos/$id.png";
+                if ($disk->exists($path)) abort_unless($disk->delete($path),500,'Impossible de retirer le logo.');
+            }
+            return ['data'=>$this->identityData($agency)];
+        });
+    }
+
     public function logo(Request $r, int $id)
     {
         $user = $r->user();
         abort_unless($user->role_enum === 'superAdmin' ||
             ($user->role_enum === 'adminAgence' && $user->Idagence == $id), 403);
-        Agence::findOrFail($id);
+        \Illuminate\Support\Facades\DB::transaction(function () use ($r,$id) {
+            Agence::lockForUpdate()->findOrFail($id);
+            $this->storeLogo($r,$id);
+        });
+        return response()->noContent();
+    }
+
+    private function storeLogo(Request $r,int $id): void
+    {
         $r->validate(['logo'=>'required|file|mimes:png,jpg,jpeg|max:2048|dimensions:max_width=2400,max_height=2400']);
         $src = imagecreatefromstring($r->file('logo')->get());
         abort_unless($src, 422, 'Logo illisible.');
@@ -32,7 +86,6 @@ class DocumentController extends Controller
         imagepng($image);
         $png = ob_get_clean();
         abort_unless(Storage::disk('local')->put("document-logos/$id.png", $png), 500);
-        return response()->noContent();
     }
 
     private function date($value): string
@@ -64,14 +117,7 @@ class DocumentController extends Controller
                     $person = $people->firstWhere('id', $r->integer('voyageur'));
                     abort_unless($person && $person->billet && $person->nom && $trip->statut_enum !== 'annulee', 409, 'Billet indisponible.');
                     $booking = $trip->passagers->firstWhere('Idpassager',$person->Idpassager);
-                    $title = 'Billet de voyage';
-                    $qr = $person->billet;
-                    $rows = [['Voyageur',$person->nom],['Siège',(string) $person->siege],['Trajet',$route],
-                        ['Départ prévu',$this->date($trip->departureTime)],['Arrivée prévue',$this->date($trip->arrivalTime)],
-                        ['Tarif individuel',$booking->tarif_unitaire === null ? 'Voir réservation' :
-                            number_format($booking->tarif_unitaire,2,',',' ').' '.$booking->devise],
-                        ['Contrôle',$person->embarque_le ? 'Embarqué le '.$this->date($person->embarque_le) : 'À contrôler']];
-                    $notes[] = 'Un billet par voyageur. Ce document ne constitue pas un reçu de paiement.';
+                    return app(DocumentRenderer::class)->ticket($booking, $person);
                 } else {
                     $title = 'Manifeste des passagers';
                     $subtitle .= ' · '.$route.' · '.$this->date($trip->departureTime);
@@ -99,11 +145,30 @@ class DocumentController extends Controller
                 $notes[] = 'Total · '.number_format($payment->centimes/100,2,',',' ').' CDF · '.str_replace('_',' ',$payment->mode).' · Agent #'.$payment->agent_id;
                 if ($payment->motif) $notes[] = 'Motif · '.$payment->motif;
                 break;
+            case 'recu-colis':
+                $payment = \Illuminate\Support\Facades\DB::table('reglements_colis')->find($id);
+                abort_unless($payment && $id,404);
+                $parcel = app(ColisController::class)->show($r,$payment->Idcolis)['data'];
+                $agency = $parcel->Idagence;
+                $title = $payment->nature === 'paiement' ? 'Reçu de paiement du colis' : 'Reçu de remboursement du colis';
+                $subtitle = $parcel->CodeColis.' · Reçu #'.$id;
+                $money = fn ($amount) => number_format($amount/100,2,',',' ').' '.$payment->devise;
+                $rows = [
+                    ['Guichet',Succursale::findOrFail($payment->Idsuccursale)->nom],
+                    ['Date (Lubumbashi)',Carbon::parse($payment->created_at)->setTimezone(self::ZONE)->format('d/m/Y H:i')],
+                    ['Tarif',$money(round($parcel->prix*100))],['Montant du mouvement',$money($payment->centimes)],
+                    ['Reste dû après opération',$money($payment->solde_centimes)],
+                    ['Mode',str_replace('_',' ',$payment->mode)],['Agent','#'.$payment->agent_id],
+                ];
+                if ($payment->motif) $notes[] = 'Motif · '.$payment->motif;
+                break;
             case 'colis':
                 $parcel = app(ColisController::class)->show($r,$id)['data'];
                 $agency = $parcel->Idagence;
                 $title = 'Bordereau de transport';
                 $subtitle = 'Colis '.$parcel->CodeColis;
+                $qr = $parcel->CodeColis;
+                if ($parcel->destination) $notes[] = 'Destination · '.$parcel->destination->nom.' · '.$parcel->destination->ville;
                 $status = match ($parcel->statut_enum) {
                     'enregistre' => 'En attente d’envoi',
                     'en_transit' => $parcel->recu_le ? 'Reçu à destination' : 'En transit',
@@ -136,7 +201,10 @@ class DocumentController extends Controller
                 $headers = ['Libellé','Montant '.$r->devise];
                 foreach (['fond'=>'Fond initial','billets'=>'Billets encaissés','rembourses'=>'Remboursements',
                     'autres'=>'Autres entrées','depenses'=>'Dépenses','especes'=>'Mouvement net en espèces',
-                    'theorique'=>'Espèces attendues','compte'=>'Espèces comptées','ecart'=>'Écart'] as $key=>$label) {
+                    'theorique'=>'Espèces attendues','compte'=>'Espèces comptées','ecart'=>'Écart',
+                    'colis'=>'Colis encaissés','colis_rembourses'=>'Colis remboursés',
+                    'avance'=>'Avances chauffeurs','versement'=>'Versements chauffeurs','restitution'=>'Restitutions chauffeurs',
+                    'envoyes'=>'Transferts envoyés','recus'=>'Transferts reçus','retours'=>'Fonds retournés'] as $key=>$label) {
                     $rows[] = [$label, ($row[$key] ?? $session[$key])/100];
                 }
                 foreach ($row['modes'] as $mode=>$amount) $rows[] = ['Net · '.str_replace('_',' ',$mode),$amount/100];

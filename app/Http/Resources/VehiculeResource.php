@@ -22,6 +22,7 @@ class VehiculeResource extends JsonResource
             'modele' => $this->modele,
             'couleur' => $this->couleur,
             'annee' => $this->annee ? $this->annee->format('Y') : null,
+            'plan_sieges' => $this->plan_sieges,
             'capacite' => [
                 'globale' => $this->Capacite,
                 'passagers' => $this->CapacitePassagers,

@@ -14,10 +14,10 @@ use Illuminate\Support\Facades\DB;
 
 class CashController extends Controller
 {
-    use FinanceScope;
+    use FinanceScope, CashTransfers, DriverAccounts, DueAccounts;
 
     private const ZONE = 'Africa/Lubumbashi';
-    private const FIELDS = ['billets','rembourses','autres','depenses','especes','attendu','creances','agence','chauffeur','fond','theorique'];
+    private const FIELDS = ['avance','versement','restitution','envoyes','recus','retours','colis','colis_rembourses','billets','rembourses','autres','depenses','especes','attendu','creances','agence','chauffeur','fond','theorique'];
 
     private function scope(Request $r, bool $write = false): array
     {
@@ -62,12 +62,19 @@ class CashController extends Controller
             $mode = $mode ?: 'inconnu';
             $row = &$rows[$id];
             $row[$key] += $amount;
-            $net = in_array($key, ['rembourses','depenses']) ? -$amount : $amount;
+            $net = in_array($key, ['avance','versement','rembourses','colis_rembourses','depenses','envoyes']) ? -$amount : $amount;
             $row['modes'][$mode] = ($row['modes'][$mode] ?? 0) + $net;
             if ($mode === 'especes') $row['especes'] += $net;
             $row['agents'][$agent] ??= ['id'=>$agent, 'entrees'=>0, 'sorties'=>0];
             $row['agents'][$agent][$net < 0 ? 'sorties' : 'entrees'] += abs($net);
         };
+        if ($r->devise === 'CDF') $this->driverMovements($agency,$start,$end,array_keys($names),$move);
+        $this->transferMovements($agency,$r->devise,$start,$end,array_keys($names),$move);
+        $parcels = DB::table('reglements_colis')->whereIn('Idsuccursale',array_keys($names))
+            ->where('devise',$r->devise)->where('created_at','>=',$start)->where('created_at','<',$end);
+        foreach ($parcels->cursor() as $p) {
+            $move($p->Idsuccursale,$p->agent_id,$p->mode,$p->nature === 'paiement' ? 'colis' : 'colis_rembourses',$p->centimes);
+        }
         $courses = Course::where('Idagence', $agency)->when($branch, fn ($q) => $q->where('Idsuccursale', $branch));
         $ticketed = Passager::whereNotNull('tarif_unitaire')->whereNotNull('billet')->whereNull('annule_le');
         if ($r->devise === 'CDF') {
@@ -108,7 +115,14 @@ class CashController extends Controller
             $query = $this->scoped($r,$expense)->where('Idagence',$agency)->whereNull('annule_le')
                 ->when($branch, fn ($q) => $q->where('Idsuccursale',$branch))->where('devise',$r->devise)
                 ->where($date,'>=',$start)->where($date,'<',$end);
+            if (!$expense) $query->where('ventilation',false);
             if (!$expense && $r->devise === 'CDF') {
+                // La ventilation de fin de course ne représente pas un autre paiement du colis.
+                $tracked = DB::table('courses_colis as link')->join('colis as c','c.Idcolis','=','link.Idcolis')
+                    ->whereNotNull('c.payeur')->select('link.Idcource');
+                $query->where(fn ($q) => $q->whereNull('Idcource')->orWhereNotNull('saisi_par')
+                    ->orWhereNull('description')->orWhere('description','not like','Part agence%')
+                    ->orWhereNotIn('Idcource',$tracked));
                 // La part agence des courses à billets est une ventilation, pas un nouvel encaissement.
                 $query->where(fn ($q) => $q->whereNull('Idcource')->orWhereNotNull('saisi_par')
                     ->orWhere('Type_Transaction_Enum','!=','course')
@@ -129,7 +143,7 @@ class CashController extends Controller
             }
             unset($agent);
             $row['agents'] = array_values($row['agents']);
-            if ($session?->bilan) $row = $session->bilan;
+            if ($session?->bilan) $row = $session->bilan + $zero;
             $row['session'] = $session?->makeHidden('bilan');
             foreach (self::FIELDS as $key) $total[$key] += $row[$key];
         }
@@ -176,6 +190,8 @@ class CashController extends Controller
                 $session->update(['compte'=>$r->integer('centimes'),'ecart'=>$delta,'motif'=>$r->motif,
                     'ferme_le'=>now(),'ferme_par'=>$r->user()->id,'bilan'=>$snapshot]);
             }
+            \App\Services\FinanceControl::log($agency,$branch,$r->devise,$r->action==='ouvrir'?'Ouverture de caisse':'Clôture de caisse',
+                $r->jour.(isset($delta)?' · Écart '.number_format($delta/100,2,',',' '):''),$r->integer('centimes'),$r->motif);
             return ['success'=>true];
         });
     }

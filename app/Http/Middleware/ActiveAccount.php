@@ -10,6 +10,7 @@ class ActiveAccount
     public function handle(Request $request, Closure $next)
     {
         $user = $request->user();
+        abort_unless($user instanceof \App\Models\User, 403);
         if (!$user->est_actif || $user->agencyIsInactive()) {
             $user->tokens()->delete();
             return response()->json(['message' => 'Compte désactivé.'], 401);

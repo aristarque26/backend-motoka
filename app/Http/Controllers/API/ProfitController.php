@@ -42,6 +42,7 @@ class ProfitController extends Controller
         $groups = ['courses'=>[], 'vehicules'=>[], 'itineraires'=>[], 'succursales'=>[]];
         $empty = ['recettes'=>0,'depenses'=>0,'resultat'=>0,'carburant'=>0,'volume'=>0,'postes'=>[]];
         $total = $empty;
+        $months = $samples = [];
         $add = function (&$row, $side, $amount, $label, $volume) {
             $row[$side] += $amount;
             $row['resultat'] = $row['recettes'] - $row['depenses'];
@@ -56,7 +57,7 @@ class ProfitController extends Controller
         foreach ([false,true] as $expense) {
             $side = $expense ? 'depenses' : 'recettes';
             $query = $this->filtered($r,$expense)->whereNull('annule_le');
-            $query->chunkById(500, function ($items) use ($expense,$side,$empty,$add,&$groups,&$total) {
+            $query->chunkById(500, function ($items) use ($expense,$side,$empty,$add,&$groups,&$total,&$months,&$samples) {
                 $trips = Course::whereKey($items->pluck('Idcource')->filter()->unique()->all())
                     ->get(['Idcource','Idvehicule','Iditinerary','nomCourse'])->keyBy('Idcource');
                 $repairs = $expense ? Maintenance::whereKey($items->pluck('IdMaintenance')->filter()->unique()->all())
@@ -67,6 +68,15 @@ class ProfitController extends Controller
                     $amount = (int) round(($expense ? $entry->Montant : $entry->montant) * 100);
                     $label = $entry->poste ?? $entry->typeDepense_ENUM ?? 'autre';
                     $volume = (int) round(($entry->litres ?? 0) * 100);
+                    $date = ($expense ? $entry->Date_Depense : $entry->Date_Paiement)
+                        ?->copy()->setTimezone('Africa/Lubumbashi');
+                    $month = $date?->format('Y-m') ?? 'Sans date';
+                    $months[$month] ??= ['mois'=>$month,'recettes'=>0,'depenses'=>0,'resultat'=>0];
+                    $months[$month][$side] += $amount;
+                    $months[$month]['resultat'] += $expense ? -$amount : $amount;
+                    if ($expense && $amount > 0) {
+                        $samples[$label][$entry->IdDepense] = $amount;
+                    }
                     $add($total, $side, $amount, $label, $volume);
                     foreach (['courses'=>$entry->Idcource,'vehicules'=>$vehicle,
                         'itineraires'=>$trip?->Iditinerary,'succursales'=>$entry->Idsuccursale] as $key=>$id) {
@@ -92,6 +102,27 @@ class ProfitController extends Controller
             unset($row);
             $rows = collect($rows)->sortByDesc('resultat')->values()->all();
         }
-        return ['data'=>['total'=>$total] + $groups];
+        krsort($months);
+        $alerts = [];
+        foreach ($samples as $label=>$values) {
+            if (count($values) < 5) continue;
+            $median = collect($values)->median();
+            foreach ($values as $id=>$amount) {
+                if ($amount >= 2 * $median) {
+                    $alerts[] = ['id'=>$id,'poste'=>$label,'montant'=>$amount,
+                        'mediane'=>(int)round($median),'effectif'=>count($values)];
+                }
+            }
+        }
+        $largest = collect($alerts)->sortByDesc('montant')->take(10)->values();
+        $details = $this->scoped($r,true)->whereKey($largest->pluck('id')->all())
+            ->get(['IdDepense','Libelle','Date_Depense','Idcource'])->keyBy('IdDepense');
+        $largest = $largest->map(function ($alert) use ($details) {
+            $entry = $details->get($alert['id']);
+            return $alert + ['libelle'=>$entry?->Libelle,'course'=>$entry?->Idcource,
+                'jour'=>$entry?->Date_Depense?->setTimezone('Africa/Lubumbashi')->toDateString()];
+        });
+        return ['data'=>['total'=>$total,'mois'=>array_values($months),'alertes'=>$largest,
+            'nombre_alertes'=>count($alerts)] + $groups];
     }
 }

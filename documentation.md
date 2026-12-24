@@ -80,6 +80,12 @@ Le serveur contrôle les autorisations. Pour reproduire les menus du mobile, con
 | `IdSalaireChauffeur`, `IdTicketSupp` | Clés des fiches de paie et tickets de support |
 
 <a id="administration"></a>
+### Signalement et dépenses après une coupure réseau
+
+Pour `POST /courses/{id}/signaler`, les étapes `depart` et `arrivee` acceptent ensemble `reference_mobile` (64 caractères maximum) et `signale_le` (UTC ISO 8601 avec millisecondes, par exemple `2026-12-22T08:35:00.000Z`). Sans ces deux champs, l’heure du serveur reste utilisée. Le serveur vérifie l’affectation et l’état de la course. Un signalement ne peut pas précéder la création de la course ou, pour une arrivée, la confirmation du départ. Le délai maximal est de sept jours et la tolérance d’horloge future de deux minutes.
+
+Conserver la même référence et le même instant lors des nouvelles tentatives. Une répétition identique retourne la confirmation existante sans nouvelle notification. Un signalement concurrent incompatible reçoit 409. Les dépenses reprennent la même `reference_saisie` et les mêmes champs sur `POST /depenses`. Les paiements, le contrôle des billets et les retraits restent en ligne.
+
 ## 3. Agences, abonnements, succursales et comptes
 
 ### Fiches et historiques paginés
@@ -131,7 +137,16 @@ Un seul responsable désigné par succursale. `responsable: false` crée un admi
 {"numeroPermis":"ABC123","DateValidite":"2099-12-31","type_contrat":"salarie","salaireBase":100000,"commission":10}
 ```
 
-Permis de 5 à 20 lettres majuscules ou chiffres et date future. Contrats `salarie` ou `adherent`. Le passage au contrat `adherent` déclenche une recette en USD, avec `frais_adhesion` de 50 par défaut. Confirmer le montant et le mode de paiement avant ce changement. États `statut_Enum` — `dispo`, `en_course`, `conge`, `suspendu`. Le statut `en_course` dépend de la course active. La liste accepte aussi `statut=incomplet`. Les gains `revenu` et `NbreCourse` sont calculés sur les courses terminées. `NoteMoyenne` existe, sans circuit complet de notation.
+Permis de 5 à 20 lettres majuscules ou chiffres et date future. Contrats `salarie` ou `adherent`. Le passage au contrat `adherent` déclenche une recette en USD, avec `frais_adhesion` de 50 par défaut. Confirmer le montant et le mode de paiement avant ce changement. États `statut_Enum` — `dispo`, `en_course`, `conge`, `suspendu`. Le statut `en_course` dépend de la course active. La liste accepte aussi `statut=incomplet`. Les gains `revenu` et `NbreCourse` sont calculés sur les courses terminées. `NoteMoyenne` est la moyenne globale recalculée à chaque évaluation. Zéro indique une absence de notes.
+
+#### Performance des chauffeurs
+
+Ces routes utilisent l’identifiant du compte chauffeur. Accès réservé aux administrateurs. Un administrateur de succursale voit les chauffeurs rattachés à sa succursale et les courses qui en partent ou y arrivent. Les statistiques de cet écran suivent ce périmètre et peuvent différer de la moyenne globale du profil.
+
+- `GET /admin/chauffeurs/{id}/performance?filtre=toutes&page=1` renvoie `stats` (total, notes, moyenne nullable, mesures, ponctuels), `semaines`, `classement`, `perimetre` et `historique` paginé par cinq. Le filtre concerne uniquement l’historique et accepte `toutes`, `attente` ou `notees`. Les dates de confirmation et d’évaluation sont en UTC ISO 8601.
+- `POST /admin/chauffeurs/{id}/courses/{course}/evaluation` reçoit `{"note":4,"commentaire":"Bon trajet"}`. Remplacer course par Idcource. Une note entière entre 1 et 5 par course terminée. Commentaire facultatif limité à 500 caractères. Réponses 201 en cas de création, 403 pour un rôle non autorisé, 404 pour une course hors périmètre ou non terminée, 409 pour une note déjà enregistrée et 422 pour une saisie invalide.
+
+Un départ est ponctuel si le signalement ou, à défaut, la confirmation intervient au plus 15 minutes après l’heure prévue. Les courses sans horaire prévu ou sans départ enregistré sont exclues de ce taux. Les quatre compteurs de régularité indiquent les arrivées confirmées par périodes de sept jours, de la plus ancienne à la plus récente, jusqu’à aujourd’hui à Lubumbashi. Le classement retient les dix premiers comptes chauffeurs actifs évalués, par moyenne décroissante, nombre de notes décroissant puis identifiant croissant.
 
 **Parc.** Exemple de `POST /vehicules`. Réduire les capacités proposées par le mobile selon le véhicule réel.
 
@@ -202,17 +217,23 @@ Lire `data.Idcource`. Types `passager`, `colis` ou `mixte`. `PrixReel` vaut init
 | Signal du chauffeur | `POST /courses/{id}/signaler` avec `{"etape":"depart"}` | `depart_signale_le` horodaté par Laravel. La course reste `en_attente` |
 | Départ direct ou confirmé | `PUT /courses/{id}` avec `{"statut_enum":"en_cours"}` | Responsable du départ ou administration supérieure. `depart_confirme_le`, `depart_confirme_par`, ressources occupées et colis en transit |
 | Passage du chauffeur | `POST /courses/{id}/signaler` avec `{"etape":"passage","Idsuccursale":4}` | `data.passages` actualisé. Doublon ou étape indisponible (409) |
-| Signal du chauffeur | `POST /courses/{id}/signaler` avec `{"etape":"arrivee"}`` | `arrivee_signale_le` après départ confirmé. Aucun encaissement à ce stade |
-| Arrivée directe ou confirmée | `PUT /courses/{id}` avec `{"statut_enum":"termine","mode_paiement":"especes","part_confirmee":2000}` | Responsable de destination ou administration supérieure. `arrivee_confirme_le`, `arrivee_confirme_par`, libération, réception, règlement et gains |
+| Signal du chauffeur | `POST /courses/{id}/signaler` avec `{"etape":"arrivee"}` | `arrivee_signale_le` après départ confirmé. Aucun encaissement à ce stade |
+| Arrivée directe ou confirmée | `PUT /courses/{id}` avec `statut_enum=termine`, `version_bilan`, `part_confirmee` et, si nécessaire, `motif_ecart` (voir phase B) | Responsable de destination ou administration supérieure. `arrivee_confirme_le`, `arrivee_confirme_par`, libération, réception, règlement et gains |
 | Annulation | `PUT /courses/{id}` avec `{"statut_enum":"annulee"}` ou `DELETE /courses/{id}` | Annulation métier et libération des affectations. Une course clôturée est verrouillée |
 
-Lire `montant_agence` sur le détail juste avant la clôture et utiliser sa valeur pour `part_confirmee`. Le montant peut différer de `PrixReel`. En cas de conflit, rafraîchir avant toute nouvelle confirmation. La date planifiée `departureTime` est indépendante des quatre horodatages. Le dispatcher ne confirme pas le départ ou l’arrivée.
+Lire `bilan_actuel.version` et `montant_agence` sur le détail juste avant la clôture et utiliser sa valeur pour `part_confirmee`. Le montant peut différer de `PrixReel`. En cas de conflit, rafraîchir avant toute nouvelle confirmation. La date planifiée `departureTime` est indépendante des quatre horodatages. Le dispatcher ne confirme pas le départ ou l’arrivée.
 
 ### Réserver et émettre un billet
 
 Les courses acceptent `arrivalTime` facultatif en ISO 8601, strictement après `departureTime`. Envoyer null pour effacer l’arrivée prévue. Les deux horaires sont saisis par l’utilisateur.
 
-Pour réserver ou modifier, `sieges` est une liste facultative de numéros distincts de 1 à `capacite_sieges`, de longueur `nombre_sieges`. Si elle est omise à la création, le serveur affecte les premières places libres. Conflit 409 si un siège est pris. Lire les places occupées dans les passagers non annulés de la course.
+#### Plan des sièges
+
+Les administrateurs autorisés à modifier un véhicule peuvent appeler `PUT /vehicules/{vehicule}/plan-sieges` avec `{"disposition":"2+2","bloques":[3,8]}`. Le corps remplace le plan complet. Dispositions acceptées `1+1`, `1+2`, `2+1`, `2+2`, `2+3`. Les deux chiffres indiquent les places à gauche et à droite de l’allée. Les numéros progressent de gauche à droite puis de l’avant vers l’arrière, sans compter le conducteur. Envoyer un tableau vide pour débloquer toutes les places. Réponse 200 avec le véhicule sous `data`, 403 hors périmètre, 422 pour un plan invalide, 409 en cas de course en cours ou de conflit avec une réservation.
+
+Le véhicule et la fiche course exposent `plan_sieges`. En attente, la course suit le plan du véhicule. Au départ, le serveur conserve le plan et la capacité de cette course. Sans disposition, le mobile affiche 1+1 jusqu’à 5 places, 1+2 jusqu’à 18 et 2+2 au-delà. La capacité physique inclut les places bloquées. Les soustraire ainsi que les réservations actives pour calculer le solde disponible. Un billet émis peut rester à payer. Pour une réservation de groupe, utiliser les règlements par voyageur.
+
+Pour réserver ou modifier, `sieges` est une liste facultative de numéros distincts de 1 à `capacite_sieges`, de longueur `nombre_sieges`. Si elle est omise à la création, le serveur affecte les premières places libres. Conflit 409 si un siège est pris ou bloqué. Lire les places occupées dans les passagers non annulés de la course.
 
 **Étape 24A**. Pour trois sièges, envoyer par exemple `{"nomPassager":"Patrick","nombre_sieges":3,"accompagnants":["Sarah","Michel"],"sieges":[2,3,4]}` en complément du tarif et de la course. Les accompagnants suivent le premier voyageur dans l’ordre des sièges. Fournir un nom par place supplémentaire à la création et lors d’un changement d’effectif. Pour compléter les anciens dossiers déjà émis, envoyer uniquement `accompagnants` par PUT. Seuls les noms manquants sont alors modifiés.
 
@@ -225,6 +246,66 @@ Avant le départ, envoyer `POST /courses/{id}/embarquement` avec `{"billet":"MTK
 ```json
 {"Idcource":42,"nomPassager":"Alex","telephone":"0990000002","nombre_sieges":2,"tarif_unitaire":1000,"devise":"CDF","reference":"reservation-42-1"}
 ```
+
+#### Recherche publique de voyages
+
+`GET /voyages?depart=Beni&arrivee=Goma&date=2026-12-27&tri=heure&page=1` est accessible sans jeton, avec une limite de 60 requêtes par minute. Tous les paramètres sont facultatifs. Les villes acceptent une recherche partielle de 80 caractères maximum. La date correspond au jour de départ à Lubumbashi. Le tri `heure` privilégie le départ le plus proche et `prix` affiche les tarifs les plus bas en premier, puis les tarifs inconnus. Pagination de 15 voyages.
+
+```json
+{"current_page":1,"last_page":1,"total":1,"data":[{"id":42,"agence":"Agence exemple","depart":"Beni","arrivee":"Goma","depart_le":"2026-12-27T06:00:00.000000Z","arrivee_le":null,"tarif_cdf":"25000.00","places_libres":8,"limite_guichet":"2026-12-27T04:00:00.000000Z"}]}
+```
+
+Les heures sont en UTC. Le tarif de base par place provient de l’itinéraire, jamais du prix total de la course. Une valeur null indique un tarif ou une capacité à confirmer. Zéro place indique un départ complet. Les places bloquées et les réservations actives sont déduites. La consultation ne réserve aucun siège.
+
+Les administrateurs peuvent envoyer `{"publiee":true}` à la création ou à la modification d’une course et `{"publiee":false}` pour la retirer. Les courses restent privées par défaut. Il faut deux succursales, une agence active et un départ futur avec passagers. Les courses déjà signalées au départ, annulées, terminées ou en mode encaissement direct ne figurent pas dans la recherche.
+
+#### Espace personnel du voyageur
+
+L’identité voyageur est indépendante du personnel. Les requêtes authentifiées de cette rubrique emploient le jeton Bearer voyageur. Ne jamais partager le jeton du personnel. L’inscription et la connexion renvoient `token` et `profil` (id, nom, email, telephone). Le jeton est créé pour 30 jours au maximum.
+
+- `POST /voyageur/inscription` attend nom, telephone, email, password et password_confirmation. Le mot de passe comporte au moins huit caractères. Réponse 201.
+- `POST /voyageur/connexion` attend email et password.
+- `PUT /voyageur/mot-de-passe` exige le jeton voyageur, `current_password`, `password` (8 caractères minimum, 72 octets maximum, différent du mot de passe actuel) et `password_confirmation`. Succès 204, les autres sessions sont révoquées. Données invalides 422. Limite de cinq tentatives en dix minutes.
+- `GET /voyageur/profil` lit le profil. `PUT /voyageur/profil` modifie nom et telephone. `POST /voyageur/deconnexion` révoque la session courante (204).
+- `GET /voyageur/voyages/{id}/sieges` retourne capacite, plan, occupes, tarif_cdf, depart_le, depart, arrivee et agence. Aucun nom de passager. Utiliser l’identifiant public de la course.
+- `POST /voyageur/reservations` associe chaque siège au nom de même position. Le serveur contrôle le tarif par place et les places sous verrou. Une seule réservation en attente par compte et par course, de 1 à 20 personnes. Réutiliser la même référence et le même contenu après une interruption (201 puis 200). Un conflit renvoie 409.
+
+```json
+{"voyage":42,"reference":"reservation-mobile-123","sieges":[1,3],"noms":["Marie","Alex"],"tarif_cdf":"25000.00"}
+```
+
+La réponse contient id et echeance_le. L’échéance est calculée à partir du départ prévu, selon la marge de la course. Le règlement au guichet déclenche l’émission. Le client ne peut ni modifier le tarif ni déclarer un paiement.
+
+- `GET /voyageur/reservations?page=1` retourne data, current_page et last_page. Chaque page contient au plus 10 dossiers du compte connecté. Les états sont attente, confirmee, expiree et annulee. Une confirmation signifie que les billets ont été émis. Afficher le montant encaissé séparément. Le champ billet de chaque voyageur sert directement de contenu au QR et devient null après son embarquement, annulation ou départ.
+- `GET /voyageur/reservations?page=1&wallet=1` ajoute `pending` (réservations en attente avec échéance future) et `wallet`, une liste indépendante de la pagination et triée par départ croissant. Elle regroupe les réservations confirmées à venir avec au moins un billet à contrôler. Remplacer la copie locale à chaque succès, même lorsque la liste est vide. Masquer les QR sans billet, déjà contrôlés ou dont le départ prévu est passé. Hors connexion, afficher la date de synchronisation. Le serveur reste responsable de la validation.
+- `GET /voyageur/reservations/{id}/billets/{person}` renvoie le PDF A5 individuel (`application/pdf`, `no-store`). Utiliser le jeton du titulaire, l’identifiant de réservation et `voyageurs[].id` pour `{person}`. Le numéro de siège ne sert pas d’identifiant. Réponse 404 pour un dossier inaccessible ou un passager étranger au dossier, 409 si le billet est indisponible. Le reçu de paiement reste distinct.
+- `DELETE /voyageur/reservations/{id}` libère tout le groupe en attente (204). Les billets émis et les dossiers encaissés doivent être traités par l’agence.
+
+#### Paiement au guichet des réservations voyageurs
+
+Le formulaire de course accepte `marge_guichet` en minutes (30, 60, 120, 360 ou 1440, défaut 120). La recherche publique et le plan du voyageur renvoient `limite_guichet` en UTC. À cette heure la réservation autonome ferme et les dossiers impayés expirent. Le guichet peut toujours effectuer une vente directe. La modification d’une course ne peut pas raccourcir une échéance déjà accordée. Un report du départ recalcule l’échéance des réservations au guichet en attente.
+
+Les nouvelles réservations voyageurs portent `au_guichet=true`. Le client présente son numéro de dossier à la succursale de départ. Les administrateurs de l’agence et de cette succursale reçoivent une notification interne de type course à la réservation et à l’annulation client.
+
+Après réception effective des espèces, envoyer à `POST /passagers/{id}/reglements` le montant reçu en centimes de CDF, entre le minimum de la réservation et son total (phase K). Exemple pour 5 000 CDF avec le dossier 42 :
+
+```json
+{"guichet":true,"reference":"guichet-42","nature":"paiement","mode":"especes","centimes":500000}
+```
+
+Le serveur enregistre le reçu et émet un billet par voyageur dans la même transaction. Réutiliser la référence en cas de reprise. Une avance est refusée (422), tout comme une émission seule pour un dossier payant au guichet (409). Les anciennes réservations et les dossiers saisis par le personnel gardent leur fonctionnement.
+
+#### Réservation administrative avec échéance
+
+`GET /courses?compact=1&reservation=1` restreint la liste aux départs accessibles à la billetterie, en attente et sans départ signalé. Les courses de colis seuls ou avec encaissement direct sont exclues. Les résultats sont paginés et acceptent `q`. Le champ `places_libres` vaut zéro quand la course est complète et null en l’absence de capacité définie. Le serveur revérifie les sièges à l’enregistrement.
+
+`POST /passagers` accepte en plus `duree_minutes` (15, 30, 60, 120). Exemple de réservation temporaire avec siège choisi :
+
+```json
+{"Idcource":42,"nomPassager":"Alex","nombre_sieges":1,"sieges":[3],"tarif_unitaire":1000,"devise":"CDF","reference":"reservation-42-2","duree_minutes":30}
+```
+
+Sans durée, aucune expiration automatique. La création fixe `echeance_le` en UTC. Une modification ou une reprise avec la même référence ne prolonge pas le délai. L’émission du billet supprime l’échéance. Pour une réservation expirée sans billet ni encaissement, `expire_le` et `annule_le` sont renseignés. Une tentative d’émission après expiration renvoie 409. Conserver le dossier et utiliser une nouvelle référence pour réserver de nouveau.
 
 La capacité provient du véhicule ou des places prévues. Utiliser `POST /passagers/{id}/billet` pour émettre, `PUT /passagers/{id}` pour modifier et `DELETE /passagers/{id}` pour annuler si le dossier le permet. Émettre ou annuler les réservations avant le départ. Le mode historique `tarif_paye` encaisse directement et ne se mélange pas aux réservations `tarif_unitaire` sur la même course.
 
@@ -246,7 +327,7 @@ La capacité provient du véhicule ou des places prévues. Utiliser `POST /passa
 
 `GET /finances/caisse?jour=2026-12-21&devise=CDF`. Administrateurs uniquement. `jour` (Lubumbashi, au plus aujourd’hui) et `devise` (CDF ou USD) obligatoires. Le superAdmin précise `Idagence`. Un administrateur local reste limité à sa succursale. Sans filtre `Idsuccursale`, l’agence voit les cumuls de toutes ses succursales et les opérations non affectées (id 0).
 
-Tous les montants sont en centimes. `data.total` et `data.succursales[]` indiquent billets, rembourses, autres, depenses, especes (net), fond et theorique (fond + espèces nettes). Le détail contient aussi agents, modes (nets), impayes et session. Le journal compte les mouvements à leur date réelle. Pour les courses à billets, la part agence automatique est exclue des entrées. Les champs agence et chauffeur ventilent les courses clôturées ce jour en CDF. Les champs attendu et creances concernent les billets émis et non annulés du jour de départ confirmé, à défaut prévu, à défaut de création de la course. Les créances sont actualisées jusqu’à la clôture de la caisse.
+Tous les montants sont en centimes. `data.total` et `data.succursales[]` indiquent billets, rembourses, colis, colis_rembourses, autres, depenses, especes (net), fond et theorique (fond + espèces nettes). Le détail contient aussi agents, modes (nets), impayes et session. Le journal compte les mouvements à leur date réelle. Pour les courses à billets, la part agence automatique est exclue des entrées. Les champs agence et chauffeur ventilent les courses clôturées ce jour en CDF. Les champs attendu et creances concernent les billets émis et non annulés du jour de départ confirmé, à défaut prévu, à défaut de création de la course. Les créances sont actualisées jusqu’à la clôture de la caisse.
 
 Pour parcourir les clôtures, utiliser `GET /finances/caisse/historique` avec le même périmètre et la même devise. Le paramètre `jour` est la borne supérieure incluse. Le résultat paginé dans `data` contient 15 clôtures par page, les plus récentes en premier. Les montants `compte` et `ecart` sont en centimes. Pour retrouver le bilan figé, ouvrir la journée avec la succursale et la devise de la ligne.
 
@@ -281,15 +362,18 @@ Pour appliquer un tarif calculé, envoyer `PrixReel` avec `appliquer_billets: tr
 <a id="colis"></a>
 ## 6. Expédition et retrait des colis
 
+`GET /colis?compact=1&page=1` conserve la pagination et les filtres. La liste mobile charge le trajet, le nom de l’accompagnateur et la succursale de destination. Elle exclut les fiches client, les billets des passagers et les plans de sièges.
+
 `POST /colis` enregistre l’envoi au départ. Exemple avec calcul au poids.
 
 ```json
-{"reference":"envoi-42-1","Idagence":2,"Idsuccursale":8,"nomExpediteur":"Marie","TelephoneExpedit":"0990000003","nomDestinateur":"Paul","telephone_destinataire":"0990000004","Poids":2.5,"methode_calcul_prix":"poids","tarif_kg":200,"devise":"CDF"}
+{"reference":"envoi-42-1","payeur":"destinataire","Idagence":2,"Idsuccursale":8,"Idsuccursale_destination":12,"nomExpediteur":"Marie","TelephoneExpedit":"0990000003","nomDestinateur":"Paul","telephone_destinataire":"0990000004","Poids":2.5,"methode_calcul_prix":"poids","tarif_kg":200,"devise":"CDF"}
 ```
 
 Pour le mode `manuel` fournir `prix`. La création renvoie `data.Idcolis`, `data.CodeColis` et un code `otp` au premier niveau. Le présenter à l’opérateur pour transmission au destinataire. Ne pas conserver le code dans les journaux ou le cache applicatif.
 
-1. Ajouter directement `Idcource`, et éventuellement `Idpassager`, ou chercher les envois libres via `GET /colis?pour_course=42&libre=1` puis appeler `POST /courses/42/colis` avec `{"colis_ids":[11,12]}`. Les colis doivent relever du départ et de l’agence de la course.
+1. Ajouter directement `Idcource`, et éventuellement `Idpassager`, ou chercher les envois libres via `GET /colis?pour_course=42&libre=1` puis appeler `POST /courses/42/colis` avec `{"colis_ids":[11,12]}`. Les colis doivent correspondre à l’agence, à la succursale de départ et à celle d’arrivée de la course. Hors course, fournir `Idsuccursale_destination` (même agence, distincte du départ). Avec `Idcource`, la destination peut être déduite de la course. La réception effective utilise toujours `Idsuccursale_reception` et `recu_le`.
+   Depuis le colis, `GET /colis/{id}/courses?page=1` renvoie les courses en attente du même trajet par pages de 15 dans `data`. Le serveur vérifie encore le poids lors de l’affectation. Un ancien colis sans destination hérite de la première arrivée retenue. Sur mobile, seul `CodeColis` est partagé via WhatsApp.
 2. Au départ confirmé, les colis passent de `enregistre` à `en_transit`. À l’arrivée confirmée, Laravel renseigne `Idsuccursale_reception` et `recu_le` pour tous les colis transportés. `Idsuccursale` conserve l’origine.
 3. Le responsable de destination valide le code via `PUT /colis/{id}` avec `{"statut_enum":"livre","otp_saisi":"123456"}`. Conserver le code sous forme de chaîne. Validité sept jours, cinq échecs au maximum. `POST /colis/{id}/code` renouvelle le code et invalide le précédent.
 4. Après remise physique, envoyer `{"statut_enum":"recupere"}` au même chemin. `recupere_le` et `retire_par` tracent le retrait. Pour un colis réceptionné avec destination, seul `adminSuccursale` de cette destination valide ces deux actions. Le départ conserve le suivi.
@@ -384,7 +468,14 @@ Toutes les routes requièrent une session. La boîte est filtrée par compte, r�
 
 | Requête | Réponse |
 |---|---|
-| `GET /notifications?page=1&non_lues=1` | Page Laravel de 20 lignes sous `data`, dernières en premier. Le filtre facultatif `type` accepte `course`, `colis`, `retrait`, `support`, `vehicule` ou `salaire` et se combine avec `non_lues` |
+| `GET /notifications?page=1&non_lues=1` | Page Laravel de 20 lignes sous `data`, dernières en premier. Le filtre facultatif `type` accepte `course`, `colis`, `retrait`, `support`, `vehicule`, `abonnement` ou `salaire` et se combine avec `non_lues` |
+| `GET /notifications/{id}` | Détail dans le périmètre courant, sinon 404. Le push fournit uniquement `notificationId` dans les données. |
+| `GET /notifications/push` | Session Bearer. Retourne `{"disabled":[],"devices":1,"registered":true}`. Le compteur concerne le compte et registered la session. |
+| `PUT /notifications/push` | Remplace les catégories désactivées pour tous les appareils, par exemple `{"disabled":["course","colis"]}`. Même liste de catégories que le filtre type. |
+| `PUT /notifications/push/appareil` | Enregistre `{"platform":"android","token":"ExpoPushToken[example123]"}` ou la plateforme ios. Les anciennes alertes ne sont pas renvoyées. |
+| `DELETE /notifications/push/appareil` | Désactive la session courante. La révocation de la session supprime aussi cet enregistrement. |
+| `GET /notifications?q=Goma` | Recherche dans le titre et le message sur toutes les pages. Maximum 100 caractères. Compatible avec type et non_lues. |
+| `POST /notifications/lire-selection` | 204. Exemple `{"jusqua":125,"type":"course","q":"Goma"}`. Au moins un filtre type ou q est obligatoire. Seules les alertes correspondantes jusqu’à cet identifiant sont marquées comme lues, toutes pages confondues. |
 | `GET /notifications/compteur` | `{"non_lues":3}` |
 | `POST /notifications/marquer-lue/{id}` | 204, répétable. Une notification hors périmètre retourne 404 |
 | `POST /notifications/tout-lire` | 204. Envoyer `{"jusqua":125}` avec le plus grand identifiant affiché pour préserver les nouvelles alertes |
@@ -459,7 +550,7 @@ Tous les appels exigent le jeton Sanctum. Télécharger le corps binaire en Blob
 
 ### Fonctions complémentaires
 
-Les notifications push système et les évaluations individuelles ne disposent pas de routes métier dédiées dans cet inventaire. Les alertes d’entretien sont disponibles. Le mobile ouvre Google Maps pour le guidage et permet de supprimer une ligne inutilisée.
+Les alertes d’entretien sont disponibles. Le mobile ouvre Google Maps pour le guidage et permet de supprimer une ligne inutilisée.
 
 <a id="routes"></a>
 ## 10. Inventaire des routes Laravel
@@ -476,6 +567,8 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | GET | `/api/admin/chauffeurs/{id}` | Session | `ChauffeurController@show` |
 | PUT | `/api/admin/chauffeurs/{id}` | Session | `ChauffeurController@updateByAdmin` |
 | DELETE | `/api/admin/chauffeurs/{id}` | Session | `ChauffeurController@destroy` |
+| GET | `/api/admin/chauffeurs/{id}/performance` | Session | `ChauffeurController@performance` |
+| POST | `/api/admin/chauffeurs/{id}/courses/{course}/evaluation` | Session | `ChauffeurController@evaluate` |
 | GET | `/api/admin/chauffeurs/{id}/courses` | Session | `ChauffeurController@courses` |
 | GET | `/api/admin/chauffeurs/{id}/salaires` | Session | `SalaireChauffeurController@index` |
 | POST | `/api/admin/chauffeurs/{id}/salaires` | Session | `SalaireChauffeurController@prepare` |
@@ -509,6 +602,10 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | GET | `/api/colis/{coli}` | Session | `ColisController@show` |
 | PUT / PATCH | `/api/colis/{coli}` | Session | `ColisController@update` |
 | DELETE | `/api/colis/{coli}` | Session | `ColisController@destroy` |
+| GET | `/api/colis/{id}/reglements` | Session | `ColisController@payments` |
+| POST | `/api/colis/{id}/reglements` | Session | `ColisController@pay` |
+| POST | `/api/colis/{id}/reprise` | Session | `ColisController@openingBalance` |
+| GET | `/api/colis/{id}/courses` | Session | `ColisController@trips` |
 | POST | `/api/colis/{id}/code` | Session | `ColisController@renew` |
 | GET | `/api/courses` | Session | `CourseControlleur@index` |
 | POST | `/api/courses` | Session | `CourseControlleur@store` |
@@ -529,13 +626,33 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | POST | `/api/depenses` | Session | `DepenseController@store` |
 | GET | `/api/depenses/{depense}` | Session | `DepenseController@show` |
 | POST | `/api/depenses/{id}/annuler` | Session | `DepenseController@annuler` |
+| GET | `/api/agences/{id}/documents` | Session | `CommercialDocumentController@index` |
+| POST | `/api/agences/{id}/documents` | Session | `CommercialDocumentController@save` |
+| POST | `/api/agences/{id}/documents/apercu` | Session | `CommercialDocumentController@preview` |
+| GET | `/api/agences/{id}/conditions` | Session | `SalesRulesController@index` |
+| POST | `/api/agences/{id}/conditions` | Session | `SalesRulesController@save` |
+| GET | `/api/agences/{id}/identite` | Session | `DocumentController@identity` | Session | `DocumentController@identity` |
+| POST | `/api/agences/{id}/identite` | Session | `DocumentController@saveIdentity` |
 | POST | `/api/documents/logo/{id}` | Session | `DocumentController@logo` |
 | GET | `/api/documents/{type}/{id?}` | Session | `DocumentController@download` |
 | GET | `/api/finances/affectations` | Session | `ProfitController@options` |
 | GET | `/api/finances/caisse` | Session | `CashController@index` |
+| GET | `/api/finances/caisse/chauffeurs` | Session | `CashController@driverAccounts` |
+| POST | `/api/finances/caisse/chauffeurs` | Session | `CashController@payDriver` |
+| GET | `/api/finances/caisse/transferts` | Session | `CashController@transfers` |
+| POST | `/api/finances/caisse/transferts` | Session | `CashController@transfer` |
+| POST | `/api/finances/caisse/transferts/{id}` | Session | `CashController@decide` |
 | GET | `/api/finances/caisse/historique` | Session | `CashController@history` |
 | POST | `/api/finances/caisse` | Session | `CashController@change` |
 | GET | `/api/finances/rapport` | Session | `TransactionFinanceController@rapport` |
+| GET | `/api/finances/echeances` | Session | `CashController@dues` |
+| POST | `/api/finances/echeances` | Session | `CashController@newDebt` |
+| POST | `/api/finances/echeances/{id}/payer` | Session | `CashController@payDebt` |
+| GET | `/api/finances/controle` | Session | `ControlController@index` |
+| POST | `/api/finances/controle/plafonds` | Session | `ControlController@limit` |
+| POST | `/api/finances/controle/{id}` | Session | `ControlController@decide` |
+| GET | `/api/finances/budgets` | Session | `BudgetController@index` |
+| POST | `/api/finances/budgets` | Session | `BudgetController@save` |
 | GET | `/api/finances/rentabilite` | Session | `ProfitController@index` |
 | GET | `/api/flotte` | Session | `PositionController@fleet` |
 | GET | `/api/itineraries` | Session | `ItineraryController@index` |
@@ -543,12 +660,21 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | GET | `/api/itineraries/{itinerary}` | Session | `ItineraryController@show` |
 | PUT / PATCH | `/api/itineraries/{itinerary}` | Session | `ItineraryController@update` |
 | DELETE | `/api/itineraries/{itinerary}` | Session | `ItineraryController@destroy` |
+| POST | `/api/mot-de-passe/code` | Public | `RecoveryController@send` |
+| POST | `/api/mot-de-passe/reinitialiser` | Public | `RecoveryController@reset` |
+| POST | `/api/public/verification` | Public | `PublicVerificationController` |
 | POST | `/api/login` | Public | `AuthController@login` |
 | POST | `/api/logout` | Session | `AuthController@logout` |
 | GET | `/api/me` | Session | `AuthController@me` |
+| GET | `/api/notifications/push` | Session | `NotificationController@settings` |
+| PUT | `/api/notifications/push` | Session | `NotificationController@preferences` |
+| PUT | `/api/notifications/push/appareil` | Session | `NotificationController@registerDevice` |
+| DELETE | `/api/notifications/push/appareil` | Session | `NotificationController@removeDevice` |
+| GET | `/api/notifications/{id}` | Session | `NotificationController@show` |
 | GET | `/api/notifications` | Session | `NotificationController@index` |
 | GET | `/api/notifications/compteur` | Session | `NotificationController@count` |
 | POST | `/api/notifications/marquer-lue/{id}` | Session | `NotificationController@read` |
+| POST | `/api/notifications/lire-selection` | Session | `NotificationController@readSelection` |
 | POST | `/api/notifications/tout-lire` | Session | `NotificationController@readAll` |
 | GET | `/api/passagers` | Session | `PassagerController@index` |
 | POST | `/api/passagers` | Session | `PassagerController@store` |
@@ -572,6 +698,18 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | GET | `/api/support/{id}` | Session | `TicketSupportController@show` |
 | PATCH | `/api/support/{id}` | Session | `TicketSupportController@update` |
 | POST | `/api/support/{id}/messages` | Session | `TicketSupportController@reply` |
+| POST | `/api/voyageur/inscription` | Public | `TravellerController@register` |
+| POST | `/api/voyageur/connexion` | Public | `TravellerController@login` |
+| GET | `/api/voyageur/profil` | Voyageur | `TravellerController@profile` |
+| PUT | `/api/voyageur/mot-de-passe` | Voyageur | `TravellerController@password` |
+| PUT | `/api/voyageur/profil` | Voyageur | `TravellerController@update` |
+| POST | `/api/voyageur/deconnexion` | Voyageur | `TravellerController@logout` |
+| GET | `/api/voyageur/voyages/{id}/sieges` | Voyageur | `TravellerController@seatMap` |
+| GET | `/api/voyageur/reservations/{id}/billets/{person}` | Voyageur | `TravellerController@ticket` |
+| GET | `/api/voyageur/reservations` | Voyageur | `TravellerController@index` |
+| POST | `/api/voyageur/reservations` | Voyageur | `TravellerController@store` |
+| DELETE | `/api/voyageur/reservations/{id}` | Voyageur | `TravellerController@cancel` |
+| GET | `/api/voyages` | Public | `PublicTripController` |
 | GET | `/api/test` | Public | `Closure` |
 | GET | `/api/transactions-finances` | Session | `TransactionFinanceController@index` |
 | POST | `/api/transactions-finances` | Session | `TransactionFinanceController@store` |
@@ -588,9 +726,249 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | DELETE | `/api/vehicules/{vehicule}` | Session | `VehiculeController@destroy` |
 | GET | `/api/vehicules/{vehicule}/alertes` | Session | `VehiculeController@alertes` |
 | PUT | `/api/vehicules/{vehicule}/assigner` | Session | `VehiculeController@assignerCourse` |
+| PUT | `/api/vehicules/{vehicule}/plan-sieges` | Session | `VehiculeController@seatPlan` |
 | PUT | `/api/vehicules/{vehicule}/kilometrage` | Session | `VehiculeController@updateKilometrage` |
 | PUT | `/api/vehicules/{vehicule}/liberer` | Session | `VehiculeController@liberer` |
 | PUT | `/api/vehicules/{vehicule}/maintenance` | Session | `VehiculeController@mettreMaintenance` |
 | POST | `/api/vehicules/{vehicule}/maintenances` | Session | `VehiculeController@recordMaintenance` |
 | GET | `/api/vehicules/{vehicule}/maintenances` | Session | `VehiculeController@maintenances` |
 | PUT | `/api/vehicules/{vehicule}/remettre-service` | Session | `VehiculeController@remettreEnService` |
+
+## Récupération de compte sans connexion
+
+Choisir `espace` selon l’écran de connexion. Utiliser `professionnel` pour superAdmin, adminAgence, adminSuccursale, dispatcher et chauffeur, ou `voyageur` pour le compte personnel. Une même adresse peut correspondre aux deux espaces.
+
+1. Envoyer `email` et `espace` sans jeton à `POST /mot-de-passe/code`. Réponse 202 identique même pour une adresse inconnue. L’envoi est différé à la fin de la requête. Attendre 60 secondes avant un nouvel envoi. La limite est de six demandes par IP en dix minutes.
+2. Envoyer les mêmes champs avec `code` (chaîne de six chiffres), `password` et `password_confirmation` à `POST /mot-de-passe/reinitialiser`. Le mot de passe doit contenir au moins huit caractères et au plus 72 octets. Le dernier code expire après dix minutes ou cinq essais incorrects. Limite de douze requêtes par IP en dix minutes.
+3. Après une réponse 204, revenir à la connexion. Tous les jetons du compte ciblé sont révoqués. Aucun changement de rôle ni réactivation de compte. Afficher les erreurs 422 de validation et respecter le délai en cas de réponse 429.
+
+Utiliser un cache partagé persistant et un transport e-mail opérationnel. Ne jamais enregistrer le code ou le mot de passe dans les traces du client.
+
+## Suivi de colis et contrôle public des références
+
+`POST /public/verification` accepte sans authentification un objet JSON tel que `{"reference":"MOT-123456ABCDEF"}` ou `{"reference":"MTK-1234567890ABCDEF"}`. Transmettre la référence complète dans le corps de la requête. Ne pas placer les références dans une URL, un historique, un outil analytique ou un journal. Limite de 20 consultations par minute et par IP. Réponse 200 non mise en cache, 422 si format invalide, 404 si référence inconnue, 429 si limite atteinte.
+
+- Le champ `type` vaut `colis` ou `billet`. Les champs communs sont `etat`, `agence`, `depart`, `arrivee`. Les valeurs géographiques peuvent être nulles avant affectation.
+- Colis préfixé MOT- suivi de 12 chiffres hexadécimaux. Les champs supplémentaires sont `guichet`, `adresse`, `enregistre_le` et `recu_le`. Le parcours normal passe par `enregistre`, `affecte`, `en_transit`, `disponible`, `remise_validee` et `recupere`. Seule la réception confirmée rend le colis disponible au retrait. Le QR du bordereau contient uniquement la référence. Le code de retrait reste réservé au guichet.
+- Billet préfixé MTK- suivi de 16 chiffres hexadécimaux. Les champs supplémentaires sont `siege` et `depart_le`. Les états sont `valide`, `utilise`, `annule`, `clos` ou `indisponible`. La consultation porte sur un seul passager, sans confirmer son paiement ni enregistrer son embarquement. Pour les deux types, orienter vers l’agence en cas de statut `indisponible`.
+
+## Intelligence financière et rentabilité — règlements des colis
+
+La phase A suit les mouvements de caisse par guichet. Les tarifs `prix` sont exprimés en unités monétaires. Les règlements, les soldes et la caisse utilisent des centimes entiers (CDF ou USD), sans conversion. Le paiement Mobile Money est saisi après vérification externe. Aucun transfert n’est déclenché.
+
+### Enregistrement
+
+Sur `POST /colis`, préciser `payeur`. Pour `destinataire` (défaut), omettre `encaissement`. Pour `expediteur`, enregistrer le montant intégral au départ. Pour `partage`, saisir un acompte strictement compris entre zéro et le prix. Un tarif nul ne génère aucun règlement. Exemple de champs supplémentaires pour un colis de 50 000 CDF dont 20 000 CDF reçus au départ.
+
+```json
+{"payeur":"partage","encaissement":{"centimes":2000000,"mode":"especes"}}
+```
+
+La création du colis et du premier règlement est atomique. Utiliser une référence de dépôt unique et la conserver après une panne réseau. En cas de conflit, vérifier le colis avant de recommencer. Le solde dû est le tarif en centimes moins `paye_centimes`. Le serveur contrôle le solde avant la validation du code de remise et avant le retrait.
+
+### Guichet
+
+- `GET /colis/{id}/reglements` retourne `data` (mouvements récents en premier), `paye_centimes` (montant net) et `reprise` (montant antérieur éventuel).
+- `POST /colis/{id}/reglements` enregistre un paiement ou un remboursement. Reprendre la même référence pour une nouvelle tentative identique. Transmettre le montant net connu dans `paye_avant`. Une référence réutilisée différemment ou un montant obsolète entraîne une réponse 409. Exemple de solde au guichet d’arrivée.
+
+```json
+{"reference":"colis-solde-42","nature":"paiement","mode":"especes","devise":"CDF","centimes":3000000,"paye_avant":2000000}
+```
+
+Les modes sont `especes`, `carte_bancaire`, `m_pesa`, `orange_money` et `airtel_money`. Le guichet est celui du départ jusqu’à réception, puis celui de l’arrivée. Un paiement à la charge du destinataire nécessite la réception confirmée. Pour `remboursement`, fournir un `motif`. Les remboursements sont réservés aux administrateurs dans la limite du net du guichet actif avant remise. Aucun mouvement après retrait ni sur une caisse clôturée. Le reçu individuel est disponible par une requête GET sur `/documents/recu-colis/{id}` avec l’identifiant du règlement.
+
+### Historique et caisse
+
+Un `payeur` nul identifie un ancien envoi. Avant retrait d’un ancien colis payant, un administrateur vérifie le registre et appelle une seule fois `POST /colis/{id}/reprise` avec `centimes`, `devise` et `justificatif`. Cette opération renseigne le solde antérieur sans affecter la caisse du jour. Les colis déjà retirés sont exclus.
+
+Le rapport de caisse renvoie aussi `colis` et `colis_rembourses`. Net = billets − remboursements des billets + colis − remboursements des colis + autres entrées − dépenses. Seuls les mouvements en espèces affectent les espèces attendues. La part agence automatique des courses ayant des colis suivis est exclue des autres entrées de caisse. Le rapport financier de période conserve son calcul de répartition par course.
+
+## Intelligence financière et rentabilité — phase B
+
+Le détail `GET /courses/{id}` fournit `data.bilan_actuel` aux gestionnaires autorisés. Le chauffeur ne reçoit aucun bilan. Les courses annulées sont exclues. Pour les nouvelles clôtures, `data.bilan_cloture` conserve la situation à l’arrivée, avec `date`, `agent_id` et `motif`. Une ancienne course peut ne présenter que le bilan actuel.
+
+Les montants des bilans sont en centimes. `devises.CDF` et `devises.USD` sont indépendants. Les réservations en attente sont exclues et leurs sièges comptés dans `en_attente`. Les dossiers annulés ou expirés sont exclus.
+
+| Champ | Calcul |
+| --- | --- |
+| attendu | Valeur des billets émis + tarifs des colis + anciens paiements directs |
+| paye | Règlements nets des billets et colis + paiements directs. La reprise antérieure est déjà incluse. |
+| reste | Soldes connus des billets et des colis. Les anciens colis à vérifier figurent dans inconnu et a_verifier. |
+| ecart_cdf | Prix retenu moins tarifs en CDF. Nul au sens JSON en l’absence de tarifs CDF. |
+
+Avant confirmation, recharger le détail. Envoyer à `PUT /courses/{id}` le statut `termine`, `version_bilan` copié depuis `bilan_actuel.version` et `part_confirmee` en unités CDF (champ `montant_agence`). Si `justifier` est vrai, ajouter `motif_ecart` de 5 à 255 caractères. La justification couvre un prix différent, une devise USD ou un ancien colis à vérifier. Pour corriger le prix, le gestionnaire de départ modifie d’abord `PrixReel`, puis recharge le détail. La clôture reste possible si des sommes doivent encore être perçues à destination.
+
+Si `ventilation` est vrai, la part agence est une écriture de répartition hors caisse avec `mode_paiement_Enum` nul. Omettre `mode_paiement`. Pour une course sans mouvements suivis, conserver la confirmation du règlement et son mode de paiement. Une version absente ou périmée pour un bilan suivi ou à justifier entraîne une réponse 409. Présenter le bilan à jour avant toute nouvelle tentative. Une justification manquante donne une réponse 422.
+
+## Intelligence financière et rentabilité — phase C
+
+La caisse suit les transferts physiques d’espèces au sein d’une agence. Toutes les sommes sont en centimes entiers, séparées par devise. Le siège est représenté par une destination nulle. Aucun transfert bancaire ou Mobile Money n’est exécuté.
+
+### Lire les transferts
+
+`GET /finances/caisse/transferts` reprend les paramètres de caisse `Idagence`, `Idsuccursale`, `jour` (date de Lubumbashi) et `devise` (CDF ou USD). Le super administrateur précise l’agence. Un administrateur de succursale reste limité à son guichet. Utiliser `filtre=actifs` ou `filtre=historique`, puis `page` pour les pages de 15 lignes dans `data`.
+
+Le jour sélectionné sert au solde du guichet dans `caisse`. Les transferts ouverts restent visibles sur plusieurs jours. `a_reverser` totalise les demandes non expédiées, `en_transit` les envois et retours attendus et `recu_siege` les réceptions cumulées du siège sur le périmètre. Le cumul ne tient pas compte de dépenses ultérieures du siège. Les clés `agents`, `succursales` et `par_origine` complètent la liste.
+
+### Créer une demande ou un envoi
+
+`POST /finances/caisse/transferts` exige la date courante, une référence stable de 8 à 64 caractères, un motif et un montant positif. Exemple d’envoi direct entre deux caisses.
+
+```json
+{"Idagence":2,"Idsuccursale":8,"destination":12,"jour":"2026-12-23","devise":"CDF","action":"envoyer","reference":"fonds-0001","motif":"Besoin de monnaie","centimes":5000000}
+```
+
+Pour demander un reversement, l’agence sélectionne la succursale d’origine, utilise `action=demander` et omet la destination. Une demande ne débite aucune caisse. Pour un envoi spontané au siège, la succursale utilise `action=envoyer` sans destination. Traiter toute demande existante avant un envoi spontané. Réutiliser la référence uniquement pour répéter une requête identique.
+
+### Traiter un transfert
+
+`POST /finances/caisse/transferts/{id}` reprend les paramètres de caisse, la date courante, la devise, le montant intégral en centimes et l’action. Toute réception est effectuée par un agent différent de celui qui a expédié les fonds.
+
+| Action | Transition | Effet |
+| --- | --- | --- |
+| envoyer | demande → envoye | Débit de la succursale d’origine |
+| annuler | demande → annule | Annulation motivée par le siège, sans mouvement |
+| confirmer | envoye → recu | Crédit du guichet destinataire ou confirmation du siège |
+| refuser | envoye → refuse | Motif obligatoire, fonds toujours en transit |
+| retour | refuse → retourne | Crédit de la caisse d’origine après retour physique |
+
+Les opérations affectant une succursale nécessitent sa caisse ouverte dans la devise concernée. Une réception différée est portée au jour de sa confirmation. Chaque étape enregistre la date et l’agent et produit une notification interne de type `transfert`. Les refus et annulations exigent `motif`. Les erreurs 403, 409 et 422 indiquent respectivement un accès interdit, un conflit de caisse ou d’état et des données invalides.
+
+Les champs `envoyes`, `recus` et `retours` apparaissent dans les rapports et les exports de clôture. Le mouvement net en espèces inclut les réceptions et les retours et déduit les envois. Aucune de ces opérations ne modifie le résultat commercial.
+
+## Intelligence financière et rentabilité — phase D
+
+Les administrateurs consultent un compte par chauffeur et succursale de départ. Les montants sont des centimes CDF. Utiliser le jour courant de Lubumbashi au format YYYY-MM-DD, la devise CDF, Idagence et Idsuccursale. Le serveur impose le périmètre du compte connecté.
+
+GET `/api/finances/caisse/chauffeurs` renvoie data.chauffeurs. Avec Idchauffeur, data.bilan cumule toutes les courses terminées et data.historique liste les écritures par pages de dix (page, dates UTC). La marge estimée déduit des prix réels les parts chauffeur, commissions salariales et dépenses CDF non annulées de la succursale liées aux courses terminées. Elle exclut les frais généraux et le salaire fixe.
+
+POST sur la même URL avec Idchauffeur, operation, centimes positifs, solde signé lu dans le bilan, motif de 3 à 255 caractères et reference unique de 8 à 64 caractères par succursale. Conserver la référence lors des reprises. Réponse 201 avec data.id. En cas de conflit 409, relire le solde et l’historique avant toute nouvelle opération.
+
+| Opération | Effet sur le compte | Effet sur la caisse ouverte |
+|---|---|---|
+| versement | Réduit la part due | Sortie |
+| deja_percu | Déduit une part déjà reçue, notamment avant migration | Aucun, caisse ouverte facultative |
+| avance | Crée ou augmente une avance pour un adhérent sans part à verser | Sortie |
+| restitution | Réduit l’avance restante | Entrée |
+
+Le solde cumule les parts dues moins les versements, parts déjà perçues et avances, plus les restitutions. Les commissions salariales passent exclusivement par la paie. Vérifier l’historique antérieur au déploiement avant de payer. Aucun règlement ancien n’est déduit automatiquement.
+
+## Pilotage financier — phase E
+
+GET `/api/finances/rentabilite` conserve les groupes courses, vehicules, itineraires, succursales et le total. Devise obligatoire (CDF ou USD). Les filtres du bilan et les droits de l’administrateur s’appliquent à tous les indicateurs. Les montants sont en centimes et les écritures annulées sont exclues.
+
+- mois contient mois (AAAA-MM), recettes, depenses et resultat, par ordre décroissant des mois avec écritures en heure de Lubumbashi. Les bornes du filtre peuvent produire des mois partiels.
+- nombre_alertes compte les dépenses positives dont le montant atteint au moins deux fois la médiane du poste dans la sélection, dès cinq écritures positives. La médiane inclut la dépense évaluée. Le seuil utilise sa valeur exacte avant arrondi.
+- alertes contient au maximum les dix plus gros montants détectés avec id, poste, montant, mediane arrondie au centime, effectif, libelle, course et jour.
+- Le mobile retient les courses avec id non nul et resultat négatif pour les déficits. Le ratio résultat / recettes est affiché pour les recettes positives. Les recommandations et les alertes sont consultables dans le bilan sans envoi de notification.
+
+Un résultat dépend des dates des écritures et des affectations. Les charges communes restent dans le total. Un déficit sur une sélection peut provenir d’une recette enregistrée hors période.
+
+## Budgets mensuels — phase F
+
+GET `/api/finances/budgets` avec mois (AAAA-MM), devise (CDF ou USD), Idagence et Idsuccursale. Depuis une notification de type budget, transmettre uniquement id égal à resource_id. Le serveur vérifie les droits dans les deux cas. Accès aux administrateurs de la succursale, de son agence et au super administrateur. Une sélection correspond à une seule succursale.
+
+La réponse data contient les identifiants, succursale (nom), mois, devise, revision, total et postes. Chaque ligne donne prevu, depense, reste, projection et seuil (0, 80 ou 100). Les montants sont en centimes. Une révision à zéro indique un budget non défini. Les dépenses non annulées rattachées à la succursale sont comptées selon Date_Depense en heure de Lubumbashi, même pour les postes sans enveloppe. Les dépenses sans succursale restent hors de ces budgets. Les réparations relèvent de maintenance, les péages, missions et stationnements de autre.
+
+POST `/api/finances/budgets` crée ou remplace toutes les enveloppes du mois courant ou futur. Transmettre les mêmes paramètres de périmètre, revision lue et postes avec six montants entiers positifs ou nuls, au moins un positif. Exemple de corps JSON
+
+```json
+{"Idagence":1,"Idsuccursale":2,"mois":"2027-01","devise":"CDF","revision":0,"postes":{"carburant":5000000,"maintenance":2000000,"salaire":10000000,"assurance":0,"taxe":0,"autre":1000000}}
+```
+
+Un conflit 409 indique une révision périmée ou un mois passé. Relire le budget avant de modifier. Le total prévu est la somme des enveloppes. La projection du mois courant multiplie les dépenses cumulées par le nombre de jours du mois divisé par le numéro du jour actuel. Les autres mois renvoient null.
+
+Les alertes sont informatives. Une écriture ou une révision peut faire franchir un seuil au total ou sur une enveloppe positive. Les seuils franchis ensemble sont regroupés dans une notification aux administrateurs actifs de l’agence et de la succursale concernée, auteur inclus. Un passage direct à 100 % signale uniquement ce seuil. Une baisse réarme les seuils supérieurs. Le filtre de notifications et les préférences push acceptent budget.
+
+## Créances et dettes — phase G
+
+Les administrateurs utilisent `/api/finances/echeances` avec jour (date du jour à Lubumbashi au format AAAA-MM-JJ), devise (CDF ou USD), Idagence (obligatoire pour le super administrateur) et Idsuccursale (obligatoire en écriture, imposée pour le compte local). Tous les montants de cette API sont en centimes.
+
+GET accepte page, q (nom, référence ou nom de course), date (jour d’échéance) et filtre parmi tous, billet, colis, fournisseur, retard, solde. La réponse data contient a_recevoir, a_payer et retards calculés avant le filtre par type, ainsi que lignes paginées par 12. Le filtre solde liste les factures fournisseurs réglées. Le reste vaut montant moins paye.
+
+Les billets émis non annulés sont regroupés par réservation et suivis au jour de départ confirmé ou prévu. Les colis avec payeur connu sont rattachés à la succursale de réception dès réception, sinon à celle du départ. Leur échéance reste nulle. Pour les encaissements, utiliser les API de règlement des billets et des colis. Le filtre retard retient les échéances antérieures à la journée locale, encore impayées.
+
+POST enregistre la somme restant à régler au fournisseur. Fournir fournisseur, facture (unique pour ce fournisseur dans l’agence), categorie parmi carburant, maintenance, taxe, assurance, autre, centimes et echeance (AAAA-MM-JJ). La création renvoie data.id sans écriture de caisse.
+
+POST `/api/finances/echeances/{id}/payer` attend reference de 8 à 32 caractères stable lors des reprises, centimes et reste lu avant paiement. Le règlement partiel ou total nécessite une caisse ouverte avec des espèces suffisantes. Il crée une dépense liée et renvoie data.IdDepense et data.reste. Une annulation via le journal des dépenses rétablit le montant dû. Sur conflit 409, recharger les données avant de réessayer.
+
+La commande `php artisan finances:retards` est planifiée à 08 h 15 à Lubumbashi. Le planificateur Laravel doit fonctionner. Une alerte interne de type echeance par jour, succursale, devise et administrateur concerné regroupe les retards. resource_id identifie la succursale. Les préférences push et le filtre des notifications acceptent echeance.
+
+## Contrôle financier — phase H
+
+GET `/api/finances/controle` reçoit devise (CDF ou USD), Idagence (obligatoire pour le super administrateur), vue et page. data.central indique si l’administrateur peut décider. data.lignes contient 15 éléments par page. Les responsables de succursale sont limités à leur succursale. Les administrateurs centraux voient leur agence entière.
+
+| vue | Contenu |
+|---|---|
+| journal | Écritures et décisions depuis la migration, horodatage UTC, agent et motif disponible |
+| alertes | Doublons possibles détectés lors de la saisie, même agent, succursale, devise, date, libellé et montant |
+| attente | Demandes non comptabilisées, id de demande utilisé pour la décision |
+| plafonds | Responsables de succursale et chauffeurs actifs, réservé au niveau central |
+
+POST `/api/finances/controle/plafonds` reçoit Idagence, devise, agent (id utilisateur), avant (ancienne limite ou null), centimes (entier positif ou nul, null pour retirer) et motif de 3 à 255 caractères. Un conflit de version renvoie 409. Aucune limite par défaut. Le plafond porte sur chaque opération séparément. Zéro soumet toute dépense manuelle à validation. Les paiements fournisseurs dépassant la limite sont bloqués pour ce responsable. Le siège peut les effectuer directement. Les écritures automatiques, transferts, avances et paies suivent leurs circuits existants.
+
+POST `/api/depenses` conserve son comportement sous le plafond ou à égalité. En cas de dépassement il répond HTTP 202 avec data.etat égal à attente et data.demande. Le client doit conserver la même reference_saisie pour les reprises et ne pas présenter un 202 comme un paiement. La dépense ne touche ni caisse ni budget avant décision.
+
+POST `/api/finances/controle/{id}` reçoit Idagence, devise, decision (approuve ou refuse) et motif (3 à 255 caractères). Seul un autre administrateur central autorisé peut décider. La validation conserve la date et le saisisseur initiaux. Une journée clôturée empêche la validation. Une décision déjà prise renvoie 409. Le type de notification controle est disponible dans les préférences et les filtres.
+
+Les alertes de doublon sont des indications historiques et ne bloquent aucune opération. Les établissements doivent vérifier les justificatifs avant toute annulation. Le journal contient aussi les ouvertures et clôtures de caisse, les règlements des billets, colis et chauffeurs, les transferts, les créations de factures, les révisions de budget et les changements de plafond. Les lignes d’audit ne doivent pas être additionnées comme des recettes ou des dépenses.
+
+## Identité visuelle — phase I
+
+GET `/api/agences/{id}/identite` renvoie data.Idagence, nom, couleur_primaire (#RRGGBB), logo (URI de données PNG ou null) et version. Lecture autorisée pour les équipes de leur propre agence et pour le super administrateur. L’application publique conserve la marque Motoka. Isoler le cache par agence et le vider à la déconnexion.
+
+POST sur cette même URL en multipart/form-data pour les administrateurs d’agence et le super administrateur. Envoyer couleur_primaire et la version reçue. Le champ logo facultatif reçoit un PNG ou JPEG de 2 Mo maximum et 2 400 pixels maximum par côté. Sans fichier, le logo reste inchangé, sauf si retirer_logo vaut 1. Les deux options sont exclusives. La réponse contient l’identité actualisée. Sur conflit 409, recharger avant de publier.
+
+Le logo est converti en PNG de 480 pixels maximum sur fond blanc. L’ancien POST /api/documents/logo/{id} reste disponible et partage le même fichier. Les documents utilisent la couleur enregistrée. Pour les boutons mobiles, la luminosité est ajustée selon le mode sans écraser le code enregistré.
+
+## Documents commerciaux — phase J
+
+Les trois routes de configuration sont réservées au super administrateur et à l’administrateur de l’agence concernée. Les droits de téléchargement des documents réels restent inchangés.
+
+GET `/api/agences/{id}/documents` fournit data.nom, data.contact, data.version, data.textes et data.limites. Les limites sont exprimées en caractères par champ. Les textes restent sur une ligne à la saisie et sont échappés dans les modèles PDF.
+
+POST `/api/agences/{id}/documents` publie tous les champs ensemble. Exemple de première publication
+
+```json
+{
+  "version": 0,
+  "textes": {
+    "entete": "Beni · Butembo · Goma",
+    "coordonnees": "",
+    "mention": "Service clientèle disponible au guichet",
+    "merci": "Merci de votre confiance.",
+    "pied": "Agence de Beni",
+    "billet": "Présentez votre billet à l’embarquement.",
+    "recu": "Conservez votre reçu.",
+    "colis": "Présentez la référence au retrait."
+  }
+}
+```
+
+Un champ vide masque son texte. Si coordonnees est vide, les coordonnées de l’agence sont utilisées. Renvoyer la version lue pour chaque publication. Une modification concurrente provoque une réponse 409 et nécessite une nouvelle lecture.
+
+POST `/api/agences/{id}/documents/apercu` reçoit textes et type (billet, recu, recu-colis ou colis). Lire la réponse application/pdf en binaire. Ce spécimen sans QR valide utilise des données fictives et l’identité visuelle publiée. Il ne modifie aucune donnée. La consigne recu est commune aux reçus des billets et colis.
+
+Les textes publiés s’appliquent aux prochaines générations, y compris les rééditions et les billets téléchargés par les voyageurs. Les PDF déjà téléchargés, les manifestes, les rapports financiers et les fichiers Excel ne reçoivent pas les mentions commerciales.
+
+## Règles commerciales — phase K
+
+GET et POST `/api/agences/{id}/conditions` sont réservés à l’administrateur de cette agence et au super administrateur. GET renvoie data. Pour publier, envoyer tous les champs de data, y compris la version lue. Exemple de première publication
+
+```json
+{
+  "version": 0, "reservation": 45, "acompte": 30,
+  "embarquement": 10, "annulation": 60, "modification": 120,
+  "poids_colis": 25, "bagages": "Un sac par voyageur",
+  "colis": "Emballage fermé", "report": "Contacter le guichet de départ"
+}
+```
+
+- reservation est une durée maximale en minutes après la réservation en ligne (1 à 43 200 ou null). Le guichet ferme à la première échéance entre cette durée, la marge de la course et la fermeture d’embarquement.
+- acompte est le pourcentage minimum du tarif de groupe à recevoir en espèces au guichet pour émettre les billets en ligne (1 à 100, défaut 100). Arrondir au centime supérieur. Le guichet peut encaisser davantage sans excéder le total. Le solde suit les règlements ordinaires.
+- embarquement, annulation et modification sont des minutes avant le départ prévu. La limite est exclusive. Zéro fixe le seuil au départ. Null conserve les contrôles habituels. Maximum de 1 440 pour l’embarquement et 43 200 pour les deux autres. La modification concerne les dossiers modifiables au guichet. Le délai d’annulation couvre aussi les remboursements demandés par le client.
+- poids_colis est une limite par colis en kg (0,1 à 999 999, deux décimales, ou null). bagages, colis et report sont des consignes de 300 caractères maximum chacune. Les demandes de report sont traitées par l’agence, sans transfert automatique des sièges.
+
+Avant la confirmation, GET `/api/voyageur/voyages/{id}/sieges` fournit conditions et limite_guichet. Afficher les conditions, puis envoyer conditions.version dans version_conditions sur POST `/api/voyageur/reservations`. En cas de changement (409), recharger les sièges et demander une nouvelle confirmation. Les anciens clients sans version ne peuvent réserver que si la version vaut zéro. L’échéance renvoyée à la création fait foi. Les réservations gardent leurs propres conditions, disponibles dans conditions côté voyageur et conditions_vente côté équipe. Les dossiers antérieurs sans conditions conservent le fonctionnement historique.
+
+Pour supprimer un départ à l’initiative de l’agence après la limite client, seuls adminAgence et superAdmin peuvent envoyer annulation_agence à true avec nature remboursement et motif de 3 à 220 caractères sur POST `/api/passagers/{id}/reglements`. Cette exception exige une course en attente sans départ signalé ni confirmé et un dossier sans embarquement. Elle est journalisée. Après remboursement, annuler séparément la course.

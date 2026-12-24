@@ -11,7 +11,9 @@ class TransactionFinance extends Model
 
     protected static function booted(): void
     {
+        static::saved(fn (self $entry) => \App\Services\FinanceControl::entry($entry));
         static::saving(function (self $entry) {
+            if ($entry->ventilation) return;
             CashDay::guardEntry($entry->Idsuccursale, $entry->devise ?? 'CDF', $entry->Date_Paiement);
         });
     }
@@ -24,7 +26,7 @@ class TransactionFinance extends Model
     protected $hidden = ['reference_saisie'];
 
     protected $fillable = [
-        'reference_saisie', 'saisi_par',
+        'reference_saisie', 'saisi_par', 'ventilation',
         'montant',
         'devise',
         'mode_paiement_Enum',
@@ -39,6 +41,7 @@ class TransactionFinance extends Model
     ];
 
     protected $casts = [
+        'ventilation'=>'boolean',
         'annule_le' => 'datetime',
         'Date_Paiement' => 'datetime',
         'montant' => 'decimal:2',

@@ -26,6 +26,301 @@ class BranchTest extends TestCase
         $this->actingAs(User::factory()->create(['role_enum' => 'adminAgence', 'Idagence' => $this->agency, 'est_actif' => true]), 'sanctum');
     }
 
+    public function test_sales_rules_are_central_and_protect_cutoffs(): void
+    {
+        $url = "/api/agences/$this->agency/conditions";
+        $defaults = $this->getJson($url)->assertOk()->json('data');
+        $this->assertSame(100,$defaults['acompte']);
+        $this->postJson("/api/agences/$this->other/conditions",$defaults)->assertForbidden();
+        $this->postJson($url,['reservation'=>0]+$defaults)->assertUnprocessable();
+        $this->postJson($url,['embarquement'=>-1]+$defaults)->assertUnprocessable();
+        $branch = Succursale::create($this->fields+['Idagence'=>$this->agency])->getKey();
+        $this->actingAs(User::factory()->create(['role_enum'=>'adminSuccursale','Idagence'=>$this->agency,
+            'Idsuccursale'=>$branch,'est_actif'=>true]),'sanctum');
+        $this->postJson($url,$defaults)->assertForbidden();
+        $trip = new \App\Models\Course();
+        $trip->departureTime = now()->addMinutes(90);
+        $trip->marge_guichet = 30;
+        $rules = ['embarquement'=>45,'reservation'=>120]+$defaults;
+        $this->assertEqualsWithDelta(45,now()->diffInMinutes(\App\Services\SalesRules::deadline($trip,$rules)),0.1);
+        \App\Services\SalesRules::check($trip,null,'modification');
+        $this->expectException(\Symfony\Component\HttpKernel\Exception\HttpException::class);
+        \App\Services\SalesRules::check($trip,['modification'=>120],'modification');
+    }
+
+    public function test_commercial_document_preview_is_private_and_does_not_publish(): void
+    {
+        $url = "/api/agences/$this->agency/documents";
+        $this->getJson("/api/agences/$this->other/documents")->assertForbidden();
+        $initial = $this->getJson($url)->assertOk()->assertJsonPath('data.version',0)->json('data');
+        $text = array_map(fn ($length)=>substr(str_repeat('Beni Goma Butembo ',10),0,$length),$initial['limites']);
+        $payload = ['version'=>0,'textes'=>$text];
+        foreach (['billet','recu','recu-colis','colis'] as $type) {
+            $pdf = $this->postJson("$url/apercu",['type'=>$type]+$payload)->assertOk()
+                ->assertHeader('Content-Type','application/pdf')->getContent();
+            $this->assertStringStartsWith('%PDF-',$pdf);
+            $this->assertSame(1,preg_match_all('~/Type\s*/Page\b~',$pdf),$type);
+        }
+        $this->getJson($url)->assertJsonPath('data.version',0);
+        $this->postJson("$url/apercu",['type'=>'finances']+$payload)->assertUnprocessable();
+        $this->postJson($url,['textes'=>['merci'=>str_repeat('x',55)]+$text]+$payload)->assertUnprocessable();
+        $this->postJson($url,$payload)->assertOk()->assertJsonPath('data.version',1);
+        $this->postJson($url,$payload)->assertConflict();
+        $this->assertSame(trim($text['billet']),Agence::find($this->agency)->documents_commerciaux['textes']['billet']);
+        $this->postJson($url,['version'=>1,'textes'=>$initial['textes']])->assertOk()->assertJsonPath('data.textes.billet','');
+        $this->actingAs(User::factory()->create(['role_enum'=>'chauffeur','Idagence'=>$this->agency,'est_actif'=>true]),'sanctum');
+        $this->getJson($url)->assertForbidden();
+        $this->postJson($url,$payload)->assertForbidden();
+        $this->postJson("$url/apercu",['type'=>'billet']+$payload)->assertForbidden();
+    }
+
+    public function test_identity_is_scoped_versioned_and_shared_with_documents(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('local');
+        $url = "/api/agences/$this->agency/identite";
+        $foreign = "/api/agences/$this->other/identite";
+        $this->getJson($foreign)->assertForbidden();
+        $this->postJson($foreign,[])->assertForbidden();
+        $initial = $this->getJson($url)->assertOk()->assertJsonPath('data.logo',null)->json('data.version');
+        $input = ['version'=>$initial,'couleur_primaire'=>'#047857'];
+        $this->postJson($url,['couleur_primaire'=>'blue']+$input)->assertUnprocessable();
+        $version = $this->post($url,['logo'=>\Illuminate\Http\UploadedFile::fake()->image('logo.png',80,60)]+$input)
+            ->assertOk()->assertJsonPath('data.couleur_primaire','#047857')->json('data.version');
+        $this->assertStringStartsWith('data:image/png;base64,',$this->getJson($url)->json('data.logo'));
+        $this->postJson($url,$input)->assertConflict();
+        $this->postJson($url,['version'=>$version,'retirer_logo'=>true]+$input)->assertOk()->assertJsonPath('data.logo',null);
+        \Illuminate\Support\Facades\Storage::disk('local')->assertMissing("document-logos/$this->agency.png");
+        $this->actingAs(User::factory()->create(['role_enum'=>'chauffeur','Idagence'=>$this->agency,'est_actif'=>true]),'sanctum');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.couleur_primaire','#047857');
+        $this->postJson($url,$input)->assertForbidden();
+        $this->getJson($foreign)->assertForbidden();
+    }
+
+    public function test_expense_control_and_audit(): void
+    {
+        $hq = auth()->user();
+        $branch = Succursale::create($this->fields+['Idagence'=>$this->agency])->getKey();
+        $local = User::factory()->create(['role_enum'=>'adminSuccursale','Idagence'=>$this->agency,
+            'Idsuccursale'=>$branch,'est_actif'=>true]);
+        $url = '/api/finances/controle';
+        $limit = ['devise'=>'CDF','agent'=>$local->id,'centimes'=>10000,'avant'=>null,'motif'=>'Test de limite'];
+        $this->postJson("$url/plafonds",$limit)->assertOk();
+        $this->postJson("$url/plafonds",$limit)->assertConflict();
+        $this->getJson("$url?devise=CDF&vue=plafonds")->assertJsonPath('data.lignes.data.0.centimes',10000);
+        $this->actingAs($local,'sanctum');
+        $this->postJson("$url/plafonds",$limit)->assertForbidden();
+        $payload = ['devise'=>'CDF','Libelle'=>'Plein','typeDepense_ENUM'=>'carburant','Montant'=>110,
+            'Date_Depense'=>now('Africa/Lubumbashi')->toDateString(),'mode_paiement_Enum'=>'especes','reference_saisie'=>'pending-01'];
+        $id = $this->postJson('/api/depenses',$payload)->assertStatus(202)->json('data.demande');
+        $this->postJson('/api/depenses',$payload)->assertStatus(202)->assertJsonPath('data.demande',$id);
+        $this->getJson("$url?devise=CDF&vue=attente")->assertJsonPath('data.lignes.total',1);
+        $this->assertDatabaseCount('depenses',0);
+        $this->assertDatabaseHas('inbox',['user_id'=>$hq->id,'type'=>'controle','resource_id'=>$id]);
+        $this->getJson('/api/finances/budgets?Idsuccursale='.$branch.'&devise=CDF&mois='.substr($payload['Date_Depense'],0,7))
+            ->assertJsonPath('data.total.depense',0);
+        $decision = ['devise'=>'CDF','decision'=>'approuve','motif'=>'Justificatif reçu'];
+        $this->postJson("$url/$id",$decision)->assertForbidden();
+        $this->actingAs($hq,'sanctum');
+        $this->postJson("$url/$id",['motif'=>'']+$decision)->assertUnprocessable();
+        $this->postJson("$url/$id",$decision)->assertOk();
+        $this->postJson("$url/$id",$decision)->assertConflict();
+        $this->assertDatabaseHas('inbox',['user_id'=>$local->id,'type'=>'controle','resource_id'=>$id]);
+        $this->getJson('/api/finances/budgets?Idsuccursale='.$branch.'&devise=CDF&mois='.substr($payload['Date_Depense'],0,7))
+            ->assertJsonPath('data.total.depense',11000);
+        $this->actingAs($local,'sanctum');
+        $this->postJson('/api/depenses',$payload)->assertOk();
+        $this->assertDatabaseCount('depenses',1);
+        $second = $this->postJson('/api/depenses',['reference_saisie'=>'pending-02']+$payload)->assertStatus(202)->json('data.demande');
+        foreach ([3,4] as $i) $this->postJson('/api/depenses',['Montant'=>100,'reference_saisie'=>"ok-$i"]+$payload)->assertCreated();
+        $this->getJson("$url?devise=CDF&vue=alertes")->assertJsonPath('data.lignes.total',1);
+        $this->actingAs($hq,'sanctum');
+        $this->postJson("$url/$second",['decision'=>'refuse']+$decision)->assertOk();
+        $this->assertDatabaseCount('depenses',3);
+        $this->getJson("$url?devise=CDF&vue=journal")->assertJsonPath('data.lignes.data.0.action','Dépense refusée');
+        $this->getJson("$url?devise=USD&vue=journal")->assertJsonPath('data.lignes.total',0);
+    }
+
+    public function test_supplier_partial_payments_and_late_alerts(): void
+    {
+        $branch = Succursale::create($this->fields+['Idagence'=>$this->agency])->getKey();
+        $today = now('Africa/Lubumbashi');
+        $base = ['Idsuccursale'=>$branch,'devise'=>'CDF','jour'=>$today->toDateString()];
+        $url = '/api/finances/echeances';
+        $read = $url.'?'.http_build_query($base);
+        $input = $base+['fournisseur'=>'Station','facture'=>'FA-05','categorie'=>'carburant',
+            'centimes'=>10000,'echeance'=>$today->copy()->subDay()->toDateString()];
+        $id = $this->postJson($url,$input)->assertCreated()->json('data.id');
+        $this->postJson($url,$input)->assertConflict();
+        $this->getJson($read)->assertOk()->assertJsonPath('data.a_payer',10000)->assertJsonPath('data.retards',1);
+        $this->artisan('finances:retards');
+        $this->artisan('finances:retards');
+        $this->assertSame(1,\Illuminate\Support\Facades\DB::table('inbox')->where('type','echeance')->count());
+        $payment = $base+['reste'=>10000,'centimes'=>3500,'reference'=>'pay-test-01'];
+        $pay = "$url/$id/payer";
+        $this->postJson($pay,$payment)->assertConflict();
+        $this->postJson('/api/finances/caisse',$base+['action'=>'ouvrir','centimes'=>20000])->assertOk();
+        $expense = $this->postJson($pay,$payment)->assertCreated()->assertJsonPath('data.reste',6500)->json('data.IdDepense');
+        $this->postJson($pay,$payment)->assertConflict();
+        $this->getJson($read)->assertJsonPath('data.a_payer',6500);
+        $this->postJson($pay,['reste'=>6500,'centimes'=>6501,'reference'=>'pay-test-02']+$payment)->assertConflict();
+        $this->postJson($pay,['reste'=>6500,'centimes'=>6500,'reference'=>'pay-test-02']+$payment)->assertCreated();
+        $this->getJson($read.'&filtre=solde')->assertJsonPath('data.a_payer',0)->assertJsonPath('data.lignes.total',1);
+        $this->getJson('/api/finances/caisse?'.http_build_query($base))->assertJsonPath('data.total.theorique',10000);
+        $this->postJson("/api/depenses/$expense/annuler",['motif_annulation'=>'Erreur'])->assertOk();
+        $this->getJson($read)->assertJsonPath('data.a_payer',3500);
+    }
+
+    public function test_budget_scope_thresholds_and_reversals(): void
+    {
+        $this->travelTo(now()->setDate(2026,12,10)->setTime(10,0));
+        $agency = auth()->id();
+        $branch = Succursale::create($this->fields+['Idagence'=>$this->agency])->getKey();
+        $other = Succursale::create(['nom'=>'Autre','Idagence'=>$this->agency]+$this->fields)->getKey();
+        $admin = fn ($id)=>User::factory()->create(['role_enum'=>'adminSuccursale','Idagence'=>$this->agency,
+            'Idsuccursale'=>$id,'est_actif'=>true]);
+        $local = $admin($branch);
+        $outsider = $admin($other);
+        $url = '/api/finances/budgets';
+        $scope = ['Idsuccursale'=>$branch,'mois'=>'2026-12','devise'=>'CDF'];
+        $postes = array_fill_keys(array_keys(\App\Services\MonthlyBudget::LABELS),0);
+        $input = $scope + ['revision'=>0,'postes'=>['carburant'=>10000]+$postes];
+        $this->postJson($url,['postes'=>$postes]+$input)->assertUnprocessable();
+        $this->postJson($url,['mois'=>'2026-11']+$input)->assertConflict();
+        $id = $this->postJson($url,$input)->assertOk()->assertJsonPath('data.revision',1)->json('data.id');
+        $this->postJson($url,$input)->assertConflict();
+        $read = "$url?id=$id";
+        $expense = ['Libelle'=>'Plein','typeDepense_ENUM'=>'carburant','devise'=>'CDF','Idsuccursale'=>$branch,
+            'Date_Depense'=>'2026-12-10','mode_paiement_Enum'=>'especes'];
+        $add = fn ($n,$ref)=>$this->postJson('/api/depenses',['Montant'=>$n,'reference_saisie'=>$ref]+$expense)
+            ->assertCreated()->json('data.IdDepense');
+        $count = fn ($uid)=>\Illuminate\Support\Facades\DB::table('inbox')->where('type','budget')->where('user_id',$uid)->count();
+        $add(79,'budget-001');
+        $this->assertSame(0,$count($agency));
+        $add(1,'budget-002');
+        $this->getJson($read)->assertOk()->assertJsonPath('data.total.seuil',80)->assertJsonPath('data.total.projection',24800);
+        $add(1,'budget-003');
+        $this->assertSame(1,$count($agency));
+        $last = $add(20,'budget-004');
+        $this->assertSame(2,$count($agency));
+        $this->assertSame(2,$count($local->id));
+        $this->assertSame(0,$count($outsider->id));
+        $this->getJson($read)->assertJsonPath('data.total.reste',-100)->assertJsonPath('data.postes.carburant.seuil',100);
+        $this->postJson("/api/depenses/$last/annuler",['motif_annulation'=>'Erreur'])->assertOk();
+        $this->getJson($read)->assertJsonPath('data.total.seuil',80);
+        $add(19,'budget-005');
+        $this->assertSame(3,$count($agency));
+        $this->getJson($url.'?'.http_build_query(['devise'=>'USD']+$scope))->assertJsonPath('data.total.depense',0);
+        $this->postJson($url,['postes'=>['carburant'=>20000]+$postes,'revision'=>1]+$input)
+            ->assertOk()->assertJsonPath('data.total.seuil',0)->assertJsonPath('data.revision',2);
+        $this->actingAs($local,'sanctum');
+        $this->getJson($read)->assertOk()->assertJsonPath('data.succursale','Centre');
+        $this->postJson($url,['revision'=>2,'postes'=>['carburant'=>10000,'maintenance'=>10000]+$postes]+$input)
+            ->assertOk()->assertJsonPath('data.total.seuil',0)->assertJsonPath('data.postes.carburant.seuil',100);
+        $this->assertSame(4,$count($agency));
+        $this->actingAs($outsider,'sanctum');
+        $this->getJson($read)->assertForbidden();
+        $this->postJson($url,$input)->assertForbidden();
+    }
+
+    public function test_cash_transfer_requires_two_agents_and_never_increases_revenue(): void
+    {
+        $central = auth()->user();
+        $from = Succursale::create($this->fields+['Idagence'=>$this->agency])->getKey();
+        $to = Succursale::create(['nom'=>'Est','Idagence'=>$this->agency]+$this->fields)->getKey();
+        $foreign = Succursale::create($this->fields+['Idagence'=>$this->other])->getKey();
+        $agent = fn ($id) => User::factory()->create(['role_enum'=>'adminSuccursale','Idagence'=>$this->agency,'Idsuccursale'=>$id,'est_actif'=>true]);
+        $sender = $agent($from);
+        $receiver = $agent($to);
+        $url = '/api/finances/caisse';
+        $tr = "$url/transferts";
+        $date = now('Africa/Lubumbashi')->toDateString();
+        $base = ['jour'=>$date,'devise'=>'CDF'];
+        $cash = "$url?jour=$date&devise=CDF";
+        $payload = $base+['action'=>'envoyer','reference'=>'transfer-01','motif'=>'Besoin de monnaie','destination'=>$to,'centimes'=>3000];
+        $confirm = $base+['action'=>'confirmer','centimes'=>3000];
+        $this->actingAs($sender,'sanctum');
+        $this->postJson($tr,$payload)->assertConflict();
+        $this->postJson($url,$base+['action'=>'ouvrir','centimes'=>10000])->assertOk();
+        $this->postJson($tr,['destination'=>$from]+$payload)->assertUnprocessable();
+        $this->postJson($tr,['destination'=>$foreign]+$payload)->assertUnprocessable();
+        $this->postJson($tr,['centimes'=>10001]+$payload)->assertConflict();
+        $id = $this->postJson($tr,$payload)->assertCreated()->json('data.id');
+        $this->postJson($tr,$payload)->assertOk()->assertJsonPath('data.id',$id);
+        $this->postJson($tr,['centimes'=>1000]+$payload)->assertConflict();
+        $this->getJson($cash)->assertJsonPath('data.total.theorique',7000)->assertJsonPath('data.total.envoyes',3000);
+        $this->postJson("$tr/$id",$confirm)->assertForbidden();
+        $this->postJson($url,$base+['action'=>'fermer','theorique'=>7000,'centimes'=>7000])->assertOk();
+        $this->actingAs($receiver,'sanctum');
+        $this->postJson("$tr/$id",$confirm)->assertConflict();
+        $this->postJson($url,$base+['action'=>'ouvrir','centimes'=>0])->assertOk();
+        $this->postJson("$tr/$id",['centimes'=>2999]+$confirm)->assertConflict();
+        $this->postJson("$tr/$id",$confirm)->assertOk()->assertJsonPath('data.etat','recu');
+        $this->postJson("$tr/$id",$confirm)->assertOk();
+        $this->getJson($cash)->assertJsonPath('data.total.theorique',3000)->assertJsonPath('data.total.recus',3000);
+        $this->actingAs($central,'sanctum');
+        $this->getJson($cash)->assertJsonPath('data.total.theorique',10000)->assertJsonPath('data.total.autres',0);
+        $this->assertDatabaseCount('transactions_finances',0);
+        $this->assertDatabaseCount('depenses',0);
+        $demand = ['action'=>'demander','Idsuccursale'=>$to,'centimes'=>2000,'motif'=>'Reversement du jour','reference'=>'central-01']+$base;
+        $n = $this->postJson($tr,$demand)->assertCreated()->json('data.id');
+        $this->getJson("$tr?jour=$date&devise=CDF")->assertJsonPath('a_reverser',2000);
+        $this->actingAs($receiver,'sanctum');
+        $this->postJson("$tr/$n",['action'=>'envoyer','centimes'=>2000]+$base)->assertOk();
+        $this->postJson("$tr/$n",['centimes'=>2000]+$confirm)->assertForbidden();
+        $this->actingAs($central,'sanctum');
+        $this->postJson("$tr/$n",['action'=>'refuser','centimes'=>2000,'motif'=>'Montant incorrect']+$base)->assertOk();
+        $this->getJson("$tr?jour=$date&devise=CDF")->assertJsonPath('en_transit',2000);
+        $this->actingAs($receiver,'sanctum');
+        $this->getJson($cash)->assertJsonPath('data.total.theorique',1000);
+        $this->postJson("$tr/$n",['action'=>'retour','centimes'=>2000]+$base)->assertOk();
+        $this->getJson($cash)->assertJsonPath('data.total.theorique',3000)->assertJsonPath('data.total.retours',2000);
+        $n = $this->postJson($tr,['reference'=>'central-02','destination'=>null]+$payload)->assertCreated()->json('data.id');
+        $this->actingAs($central,'sanctum');
+        $this->postJson("$tr/$n",$confirm)->assertOk();
+        $this->getJson("$tr?jour=$date&devise=CDF")->assertJsonPath('recu_siege',3000)->assertJsonPath('en_transit',0);
+        $this->getJson("$tr?jour=$date&devise=USD")->assertJsonPath('recu_siege',0);
+    }
+
+    public function test_transfer_next_day_and_branch_privacy(): void
+    {
+        $central = auth()->user();
+        $new = fn ($name)=>Succursale::create(['nom'=>$name,'Idagence'=>$this->agency]+$this->fields)->getKey();
+        $from = $new('Beni');
+        $to = $new('Goma');
+        $other = $new('Butembo');
+        $agent = fn ($id)=>User::factory()->create(['role_enum'=>'adminSuccursale','Idagence'=>$this->agency,'Idsuccursale'=>$id,'est_actif'=>true]);
+        $sender = $agent($from);
+        $receiver = $agent($to);
+        $observer = $agent($other);
+        $day = now('Africa/Lubumbashi')->toDateString();
+        $params = ['jour'=>$day,'devise'=>'USD'];
+        $url = '/api/finances/caisse';
+        $tr = "$url/transferts";
+        $new = ['action'=>'demander','centimes'=>500,'motif'=>'Remise au siège','reference'=>'order-123','Idsuccursale'=>$from]+$params;
+        $id = $this->postJson($tr,$new)->assertCreated()->json('data.id');
+        $this->postJson("$tr/$id",['action'=>'annuler','centimes'=>500,'motif'=>'Erreur de saisie']+$params)->assertOk();
+        $this->actingAs($sender,'sanctum');
+        $this->postJson("$tr/$id",['action'=>'envoyer','centimes'=>500]+$params)->assertConflict();
+        $this->postJson($url,['action'=>'ouvrir','centimes'=>800]+$params)->assertOk();
+        $id = $this->postJson($tr,['action'=>'envoyer','destination'=>$to,'reference'=>'transfer-123']+$new)->assertCreated()->json('data.id');
+        $this->assertDatabaseHas('inbox',['type'=>'transfert','resource_id'=>$id,'user_id'=>$receiver->id]);
+        $this->assertDatabaseMissing('inbox',['type'=>'transfert','resource_id'=>$id,'user_id'=>$observer->id]);
+        $this->actingAs($observer,'sanctum');
+        $this->getJson("$tr?jour=$day&devise=USD")->assertJsonCount(0,'data.data')->assertJsonPath('en_transit',0);
+        $this->postJson("$tr/$id",['action'=>'confirmer','centimes'=>500]+$params)->assertForbidden();
+        $this->travel(1)->days();
+        $tomorrow = now('Africa/Lubumbashi')->toDateString();
+        $this->actingAs($receiver,'sanctum');
+        $this->postJson("$tr/$id",['action'=>'confirmer','centimes'=>500]+$params)->assertConflict();
+        $params['jour']=$tomorrow;
+        $this->postJson($url,['action'=>'ouvrir','centimes'=>0]+$params)->assertOk();
+        $this->postJson("$tr/$id",['action'=>'confirmer','centimes'=>500]+$params)->assertOk();
+        $this->getJson("$url?jour=$day&devise=USD")->assertJsonPath('data.total.recus',0);
+        $this->getJson("$url?jour=$tomorrow&devise=USD")->assertJsonPath('data.total.recus',500);
+        $this->actingAs($central,'sanctum');
+        $this->getJson("$url?jour=$day&devise=USD")->assertJsonPath('data.total.theorique',300);
+    }
+
     public function test_cash_day_is_scoped_and_requires_count_and_explanation(): void
     {
         $branch = Succursale::create($this->fields + ['Idagence'=>$this->agency])->getKey();

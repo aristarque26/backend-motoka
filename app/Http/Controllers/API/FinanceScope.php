@@ -161,7 +161,15 @@ trait FinanceScope
             }
         }
         $query = $driver ? Depense::where('saisi_par', $actor->id) : $this->scoped($request, $expense);
-        $entry = DB::transaction(fn () => $query->firstOrCreate(['reference_saisie' => $data['reference_saisie']], $data));
+        $entry = DB::transaction(function () use ($expense,$query,$data) {
+            if ($expense) {
+                \App\Models\User::whereKey($data['saisi_par'])->lockForUpdate()->firstOrFail();
+                $pending = \App\Services\FinanceControl::submit($data);
+                if ($pending) return $pending;
+            }
+            return $query->firstOrCreate(['reference_saisie' => $data['reference_saisie']], $data);
+        });
+        if ($entry instanceof \Illuminate\Http\JsonResponse) return $entry;
         abort_if($entry->annule_le || (clone $entry)->fill($data)->isDirty(), 409, 'Référence de saisie déjà utilisée.');
         return response()->json(['success' => true, 'data' => $entry], $entry->wasRecentlyCreated ? 201 : 200);
     }

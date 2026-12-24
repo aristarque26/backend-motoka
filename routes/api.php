@@ -15,6 +15,7 @@ use App\Http\Controllers\API\ColisController;
 use App\Http\Controllers\API\ItineraryController;
 use App\Http\Controllers\API\PassagerController;
 use App\Models\User;
+use App\Http\Controllers\API\TravellerController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 
@@ -27,6 +28,31 @@ Route::get('/test', function () {
         'message' => 'API MOTOKA fonctionne',
         'status' => 'success'
     ]);
+});
+
+Route::get('/voyages', \App\Http\Controllers\API\PublicTripController::class)->middleware('throttle:60,1');
+Route::prefix('voyageur')->controller(TravellerController::class)->group(function () {
+    Route::post('/inscription', 'register')->middleware('throttle:6,10,traveller-register');
+    Route::post('/connexion', 'login')->middleware('throttle:10,1,traveller-login');
+    Route::middleware(['auth:sanctum','throttle:90,1,traveller-api'])->group(function () {
+        Route::get('/profil', 'profile');
+        Route::put('/profil', 'update');
+        Route::put('/mot-de-passe', 'password')->middleware('throttle:5,10,traveller-password');
+        Route::post('/deconnexion', 'logout');
+        Route::get('/voyages/{id}/sieges', 'seatMap');
+        Route::get('/reservations', 'index');
+        Route::get('/reservations/{id}/billets/{person}', 'ticket')->middleware('throttle:20,1,traveller-pdf');
+        Route::post('/reservations', 'store')->middleware('throttle:10,1,traveller-hold');
+        Route::delete('/reservations/{id}', 'cancel');
+    });
+});
+
+Route::post('/public/verification', \App\Http\Controllers\API\PublicVerificationController::class)
+    ->middleware('throttle:20,1,public-verification');
+
+Route::prefix('mot-de-passe')->controller(\App\Http\Controllers\API\RecoveryController::class)->group(function () {
+    Route::post('/code', 'send')->middleware('throttle:6,10,recovery-request');
+    Route::post('/reinitialiser', 'reset')->middleware('throttle:12,10,recovery-confirm');
 });
 
 Route::post('/login', [AuthController::class, 'login']);
@@ -81,6 +107,8 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     // Routes accessibles par l'admin (création du compte chauffeur)
     Route::get('/admin/chauffeurs', [ChauffeurController::class, 'index']);
     Route::post('/admin/chauffeurs', [ChauffeurController::class, 'store'])->middleware(SubscriptionQuota::class.':utilisateurs');
+    Route::get('/admin/chauffeurs/{id}/performance', [ChauffeurController::class, 'performance']);
+    Route::post('/admin/chauffeurs/{id}/courses/{course}/evaluation', [ChauffeurController::class, 'evaluate']);
     Route::get('/admin/chauffeurs/{id}/courses', [ChauffeurController::class, 'courses']);
     Route::get('/admin/chauffeurs/{id}/salaires', [SalaireChauffeurController::class, 'index']);
     Route::post('/admin/chauffeurs/{id}/salaires', [SalaireChauffeurController::class, 'prepare']);
@@ -108,6 +136,7 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::get('/vehicules/maintenance', [VehiculeController::class, 'getEnMaintenance']);
     
     // Actions sur les véhicules
+    Route::put('/vehicules/{vehicule}/plan-sieges', [VehiculeController::class, 'seatPlan']);
     Route::put('/vehicules/{vehicule}/assigner', [VehiculeController::class, 'assignerCourse']);
     Route::put('/vehicules/{vehicule}/liberer', [VehiculeController::class, 'liberer']);
     Route::put('/vehicules/{vehicule}/maintenance', [VehiculeController::class, 'mettreMaintenance']);
@@ -129,7 +158,13 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::prefix('notifications')->controller(\App\Http\Controllers\API\NotificationController::class)->group(function () {
         Route::get('/', 'index');
         Route::get('/compteur', 'count');
+        Route::get('/push', 'settings');
+        Route::put('/push', 'preferences');
+        Route::put('/push/appareil', 'registerDevice')->middleware('throttle:30,1');
+        Route::delete('/push/appareil', 'removeDevice');
+        Route::get('/{id}', 'show')->whereNumber('id');
         Route::post('/marquer-lue/{id}', 'read');
+        Route::post('/lire-selection', 'readSelection');
         Route::post('/tout-lire', 'readAll');
     });
 
@@ -143,6 +178,10 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
 
     Route::get('/courses/clients', [CourseControlleur::class, 'clients']);
     Route::apiResource('courses', CourseControlleur::class);
+    Route::post('/colis/{id}/reprise', [ColisController::class, 'openingBalance']);
+    Route::get('/colis/{id}/reglements', [ColisController::class, 'payments']);
+    Route::post('/colis/{id}/reglements', [ColisController::class, 'pay'])->middleware('throttle:30,1,parcel-payment');
+    Route::get('/colis/{id}/courses', [ColisController::class, 'trips']);
     Route::post('/colis/{id}/code', [ColisController::class, 'renew']);
     Route::apiResource('colis', ColisController::class);
     Route::apiResource('itineraries', ItineraryController::class);
@@ -152,12 +191,32 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::post('/passagers/{id}/billet', [PassagerController::class, 'issue']);
     Route::apiResource('passagers', PassagerController::class);
     Route::get('/dashboard/statistiques', [\App\Http\Controllers\API\DashboardController::class, 'index']);
+    Route::get('/agences/{id}/documents', [\App\Http\Controllers\API\CommercialDocumentController::class, 'index'])->whereNumber('id');
+    Route::post('/agences/{id}/documents', [\App\Http\Controllers\API\CommercialDocumentController::class, 'save'])->whereNumber('id');
+    Route::post('/agences/{id}/documents/apercu', [\App\Http\Controllers\API\CommercialDocumentController::class, 'preview'])->whereNumber('id');
+    Route::get('/agences/{id}/conditions', [\App\Http\Controllers\API\SalesRulesController::class, 'index'])->whereNumber('id');
+    Route::post('/agences/{id}/conditions', [\App\Http\Controllers\API\SalesRulesController::class, 'save'])->whereNumber('id');
+    Route::get('/agences/{id}/identite', [\App\Http\Controllers\API\DocumentController::class, 'identity'])->whereNumber('id');
+    Route::post('/agences/{id}/identite', [\App\Http\Controllers\API\DocumentController::class, 'saveIdentity'])->whereNumber('id');
     Route::post('/documents/logo/{id}', [\App\Http\Controllers\API\DocumentController::class, 'logo'])->whereNumber('id');
     Route::get('/documents/{type}/{id?}', [\App\Http\Controllers\API\DocumentController::class, 'download'])->whereNumber('id');
+    Route::get('/finances/echeances', [\App\Http\Controllers\API\CashController::class, 'dues']);
+    Route::post('/finances/echeances', [\App\Http\Controllers\API\CashController::class, 'newDebt']);
+    Route::post('/finances/echeances/{id}/payer', [\App\Http\Controllers\API\CashController::class, 'payDebt'])->whereNumber('id');
+    Route::get('/finances/caisse/chauffeurs', [\App\Http\Controllers\API\CashController::class, 'driverAccounts']);
+    Route::post('/finances/caisse/chauffeurs', [\App\Http\Controllers\API\CashController::class, 'payDriver']);
+    Route::get('/finances/caisse/transferts', [\App\Http\Controllers\API\CashController::class, 'transfers']);
+    Route::post('/finances/caisse/transferts', [\App\Http\Controllers\API\CashController::class, 'transfer']);
+    Route::post('/finances/caisse/transferts/{id}', [\App\Http\Controllers\API\CashController::class, 'decide'])->whereNumber('id');
     Route::get('/finances/caisse', [\App\Http\Controllers\API\CashController::class, 'index']);
     Route::get('/finances/caisse/historique', [\App\Http\Controllers\API\CashController::class, 'history']);
     Route::post('/finances/caisse', [\App\Http\Controllers\API\CashController::class, 'change']);
     Route::get('/finances/affectations', [\App\Http\Controllers\API\ProfitController::class, 'options']);
+    Route::get('/finances/controle', [\App\Http\Controllers\API\ControlController::class, 'index']);
+    Route::post('/finances/controle/plafonds', [\App\Http\Controllers\API\ControlController::class, 'limit']);
+    Route::post('/finances/controle/{id}', [\App\Http\Controllers\API\ControlController::class, 'decide'])->whereNumber('id');
+    Route::get('/finances/budgets', [\App\Http\Controllers\API\BudgetController::class, 'index']);
+    Route::post('/finances/budgets', [\App\Http\Controllers\API\BudgetController::class, 'save']);
     Route::get('/finances/rentabilite', [\App\Http\Controllers\API\ProfitController::class, 'index']);
     Route::get('/finances/rapport', [\App\Http\Controllers\API\TransactionFinanceController::class, 'rapport']);
     foreach ([

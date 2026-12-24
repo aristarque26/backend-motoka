@@ -5,6 +5,7 @@ namespace App\Http\Controllers\API;
 use App\Http\Controllers\Controller;
 use App\Services\Inbox;
 use App\Models\Course;
+use App\Services\TripReconciliation;
 use App\Models\Succursale;
 use App\Models\Client;
 use App\Models\Vehicule;
@@ -64,6 +65,8 @@ class CourseControlleur extends Controller
         $data = $request->validate([
             'nomCourse' => "$required|string|max:50",
             'type_course' => 'sometimes|in:passager,colis,mixte',
+            'publiee' => 'sometimes|boolean',
+            'marge_guichet' => 'sometimes|integer|in:30,60,120,360,1440',
             'Iditinerary' => 'nullable|integer|exists:itineraries,Iditinerary',
             'departureTime' => 'nullable|date', 'arrivalTime' => 'nullable|date',
             'passengers' => 'sometimes|integer|min:0',
@@ -93,6 +96,19 @@ class CourseControlleur extends Controller
         }
         $start = array_key_exists('departureTime', $data) ? $data['departureTime'] : $course?->departureTime;
         $end = array_key_exists('arrivalTime', $data) ? $data['arrivalTime'] : $course?->arrivalTime;
+        if (isset($data['marge_guichet'])) {
+            abort_unless(in_array($request->user()->role_enum, ['adminAgence','adminSuccursale','superAdmin']),403);
+        }
+        if (array_key_exists('publiee', $data)) {
+            abort_unless(in_array($request->user()->role_enum, ['adminAgence','adminSuccursale','superAdmin']), 403);
+            if ($data['publiee']) {
+                abort_unless(($data['Idsuccursale_arrivee'] ?? $course?->Idsuccursale_arrivee) &&
+                    ($data['Idsuccursale'] ?? $course?->Idsuccursale ?? $request->user()->Idsuccursale),
+                    422, 'Pour publier, renseignez les succursales de départ et d’arrivée.');
+                abort_unless($start && $start->isFuture() && ($data['type_course'] ?? $course?->type_course ?? 'passager') !== 'colis',
+                    422, 'Pour publier, choisissez un départ futur avec transport de passagers.');
+            }
+        }
         abort_if($end && (!$start || $end->lte($start)), 422, 'L’arrivée prévue doit suivre le départ prévu.');
         return $data;
     }
@@ -150,6 +166,8 @@ class CourseControlleur extends Controller
         $user = $request->user();
         abort_unless($user->role_enum === 'chauffeur', 403);
         $input = $request->validate(['etape' => 'required|in:depart,arrivee,passage',
+            'reference_mobile'=>'required_with:signale_le|string|max:64',
+            'signale_le'=>'required_with:reference_mobile|date_format:Y-m-d\\TH:i:s.v\\Z',
             'Idsuccursale' => 'required_if:etape,passage|integer|min:1']);
         $step = $input['etape'];
         return DB::transaction(function () use ($user, $step, $id, $input) {
@@ -167,10 +185,24 @@ class CourseControlleur extends Controller
                 return ['data' => ['passages' => $history]];
             }
             $key = $step.'_signale_le';
+            $reference = $step.'_reference';
+            $instant = now();
+            if (isset($input['reference_mobile'])) {
+                $instant = \Illuminate\Support\Carbon::parse($input['signale_le'])->setTimezone(config('app.timezone'))->startOfSecond();
+                if ($course->$key && $course->$reference === $input['reference_mobile']) {
+                    abort_unless($course->$key->equalTo($instant), 409, 'Heure différente pour le même signalement.');
+                    return ['data'=>[$key=>$course->$key]];
+                }
+                abort_if($instant->gt(now()->addMinutes(2)) || $instant->lt(now()->subDays(7))
+                    || $instant->lt($course->created_at)
+                    || ($step === 'arrivee' && $course->depart_confirme_le && $instant->lt($course->depart_confirme_le)),
+                    422, 'Heure du signalement incompatible avec la course. Vérifiez la date du téléphone.');
+                $course->$reference = $input['reference_mobile'];
+            }
             abort_if($course->$key || $course->statut_enum !== ($step === 'depart' ? 'en_attente' : 'en_cours'),
                 409, 'Étape déjà signalée ou non disponible. Vérifiez la confirmation du départ.');
             Inbox::trip($course, $step === 'depart' ? 'Départ signalé' : 'Arrivée signalée', true);
-            $course->$key = now();
+            $course->$key = $instant;
             $course->save();
             return ['data' => [$key => $course->$key]];
         });
@@ -216,9 +248,11 @@ class CourseControlleur extends Controller
             return;
         }
         $payment = $request->validate(['mode_paiement' => 'sometimes|in:especes,carte_bancaire,m_pesa,orange_money,airtel_money']);
+        $allocation = $course->bilan_cloture['ventilation'] ?? false;
         $course->transactions()->create([
+            'ventilation'=>$allocation,
             'montant' => $course->montant_agence, 'devise' => 'CDF',
-            'mode_paiement_Enum' => $payment['mode_paiement'] ?? 'especes',
+            'mode_paiement_Enum' => $allocation ? null : ($payment['mode_paiement'] ?? 'especes'),
             'Type_Transaction_Enum' => $course->type_course === 'colis' ? 'colis' : 'course',
             'Date_Paiement' => now(), 'Idagence' => $course->Idagence, 'Idsuccursale' => $course->Idsuccursale,
             'description' => 'Part agence · '.$course->nomCourse,
@@ -256,6 +290,17 @@ class CourseControlleur extends Controller
                 }
             }
 
+            if ($request->boolean('reservation')) {
+                if (!in_array($user->role_enum, ['adminAgence','adminSuccursale','superAdmin','dispatcher'])) {
+                    return response()->json(['message'=>'Accès non autorisé'], 403);
+                }
+                $query->where('statut_enum','en_attente')->whereIn('type_course',['passager','mixte'])->whereNull('depart_signale_le')
+                    ->whereDoesntHave('passagers', fn ($q) => $q->whereNull('annule_le')->whereNull('tarif_unitaire'));
+                if ($user->role_enum !== 'superAdmin' && $user->Idsuccursale) {
+                    $query->where('Idsuccursale',$user->Idsuccursale);
+                }
+                $query->orderByRaw('CASE WHEN departureTime IS NULL THEN 1 ELSE 0 END')->orderBy('departureTime');
+            }
             // Filtres optionnels
             if ($request->has('statut')) {
                 $query->where('statut_enum', $request->statut);
@@ -282,7 +327,17 @@ class CourseControlleur extends Controller
                     'AdresseArrive','statut_enum','PrixReel','Distance_Km','departureTime','arrivalTime',
                     'depart_signale_le','depart_confirme_le','arrivee_signale_le','arrivee_confirme_le']);
             }
+            $availability = $request->boolean('reservation') && $request->boolean('compact');
+            if ($availability) {
+                $query->withSeatAvailability();
+            }
             $courses = $query->latest('departureTime')->latest('Idcource')->paginate(20);
+            if ($availability) {
+                $courses->through(function ($trip) {
+                    $trip->places_libres = $trip->availableSeats();
+                    return $trip->unsetRelation('vehicule')->makeHidden(['places_prises','Idvehicule','passengers']);
+                });
+            }
 
             return response()->json([
                 'success' => true,
@@ -362,6 +417,7 @@ class CourseControlleur extends Controller
             $course = Course::create($data);
             Inbox::assignment($course);
             if ($course->statut_enum === 'en_cours') {
+                $course->plan_sieges = ['capacite'=>$course->seatLimit()] + ($vehicule?->plan_sieges ?? []);
                 $course->depart_confirme_le = now();
                 $course->depart_confirme_par = $user->id;
                 $course->save();
@@ -402,9 +458,18 @@ class CourseControlleur extends Controller
                 $course->unsetRelation('transactions');
             }
 
-            $course->capacite_sieges = $course->seatLimit();
+            $course->capacite_sieges = $course->plan_sieges['capacite'] ?? $course->seatLimit();
+            if ($course->statut_enum === 'en_attente') {
+                $course->plan_sieges = $course->vehicule?->plan_sieges;
+                if (!$driver && \App\Models\Passager::expireDue($course->getKey())) {
+                    $course->load('passagers.colis');
+                }
+            }
             if ($driver) {
                 $course->unsetRelation('colis')->unsetRelation('passagers');
+            } elseif ($course->statut_enum !== 'annulee') {
+                $course->makeVisible('bilan_cloture');
+                $course->bilan_actuel = app(TripReconciliation::class)->report($course);
             }
             return response()->json([
                 'success' => true,
@@ -432,16 +497,22 @@ class CourseControlleur extends Controller
                 abort_if($course->Idagence !== $user->Idagence || ($user->Idsuccursale && $responsible !== $user->Idsuccursale), 403);
                 if ($user->Idsuccursale && $arrival && $course->Idsuccursale_arrivee) {
                     abort_if($user->role_enum !== 'adminSuccursale' || array_diff(array_keys($request->all()),
-                        ['statut_enum', 'part_confirmee', 'mode_paiement']), 403);
+                        ['statut_enum', 'part_confirmee', 'mode_paiement', 'version_bilan', 'motif_ecart']), 403);
                 }
             }
 
+            \App\Models\Passager::expireDue($course->getKey());
             abort_if(in_array($course->statut_enum, ['termine', 'annulee']), 409, 'Course clôturée.');
             $data = $this->fields($request, false, $course);
             $status = $data['statut_enum'] ?? $course->statut_enum;
             abort_if($user->role_enum === 'dispatcher' && $status !== $course->statut_enum && in_array($status, ['en_cours', 'termine']), 403);
             if ($course->depart_signale_le && $course->statut_enum === 'en_attente') {
                 abort_if(array_diff(array_keys($data), ['statut_enum', 'PrixReel', 'paye_a']), 409, 'Départ déjà signalé.');
+            }
+            if (((array_key_exists('Idsuccursale',$data) && $data['Idsuccursale'] != $course->Idsuccursale)
+                || (array_key_exists('Idsuccursale_arrivee',$data) && $data['Idsuccursale_arrivee'] != $course->Idsuccursale_arrivee))
+                && $course->colis()->exists()) {
+                abort(409, 'Les succursales de cette course sont liées à des colis déjà affectés.');
             }
             if (array_intersect(['Idsuccursale', 'Idsuccursale_arrivee', 'Iditinerary'], array_keys($data)) && ($course->Idsuccursale_arrivee || isset($data['Idsuccursale_arrivee']))) {
                 $this->stops($data + $course->getAttributes());
@@ -511,7 +582,11 @@ class CourseControlleur extends Controller
                 $reserved = (int) (clone $bookings)->sum('nombre_sieges');
                 $limit = $selected?->CapacitePassagers ?? $selected?->Capacite ?? $data['passengers'] ?? $course->passengers;
                 if ($reserved) {
-                    $highest = (clone $bookings)->get(['sieges'])->flatMap(fn ($p) => $p->sieges ?? [])->max();
+                    $numbers = (clone $bookings)->get(['sieges'])->flatMap(fn ($p) => $p->sieges ?? []);
+                    $highest = $numbers->max();
+                    $blocked = $selected?->plan_sieges['bloques'] ?? [];
+                    abort_if($numbers->intersect($blocked)->isNotEmpty() || $reserved > $limit - count($blocked),
+                        409, 'Le plan du véhicule ne permet pas de conserver les places réservées.');
                     abort_if($highest > $limit, 409, 'Un siège réservé dépasse la nouvelle capacité.');
                 }
                 abort_if($reserved && (($data['type_course'] ?? $course->type_course) === 'colis' || $reserved > $limit),
@@ -535,6 +610,24 @@ class CourseControlleur extends Controller
                 $course->passagers()->whereNull('annule_le')->update(['annule_le' => now()]);
             }
             $course->fill($data);
+            if ($course->isDirty(['departureTime','marge_guichet']) && $status !== 'annulee') {
+                $pending = $course->passagers()->where('au_guichet',true)->whereNull('annule_le')->whereNull('billet');
+                if ($pending->exists()) {
+                    $deadline = $course->counterDeadline();
+                    abort_unless($deadline?->isFuture(),409,'Des réservations au guichet nécessitent une échéance future.');
+                    abort_if((clone $pending)->where('echeance_le','>',$deadline)->exists(),409,
+                        'Impossible de raccourcir le délai déjà accordé aux voyageurs.');
+                    if ($course->isDirty('departureTime')) {
+                        foreach ($pending->without('voyageurs')->lockForUpdate()->get() as $booking) {
+                            $terms = ($booking->conditions_vente??[]) + \App\Services\SalesRules::DEFAULTS;
+                            $newDeadline = \App\Services\SalesRules::deadline($course,$terms);
+                            if ($terms['reservation']) $newDeadline = $newDeadline->min($booking->echeance_le);
+                            abort_if($newDeadline->lt($booking->echeance_le),409,'Ce départ raccourcirait une échéance déjà accordée.');
+                            $booking->update(['echeance_le'=>$newDeadline]);
+                        }
+                    }
+                }
+            }
             if ($previous !== $driverId && $status === 'en_attente') {
                 Inbox::assignment($course);
             }
@@ -548,6 +641,16 @@ class CourseControlleur extends Controller
                 $course->depart_confirme_par = $user->id;
             }
             if ($status === 'termine') {
+                $review = $request->validate(['version_bilan'=>'sometimes|string|size:64','motif_ecart'=>'nullable|string|min:5|max:255']);
+                $report = app(TripReconciliation::class)->report($course,true);
+                if ($report['ventilation'] || $report['justifier'] || isset($review['version_bilan'])) {
+                    abort_if(($review['version_bilan'] ?? '') !== $report['version'],409,
+                        'Le bilan doit être vérifié. Actualisez la course avant de confirmer.');
+                }
+                abort_if($report['justifier'] && empty($review['motif_ecart']),422,
+                    'Justifiez la différence de prix, les devises distinctes ou les montants à vérifier.');
+                $course->bilan_cloture = $report + ['agent_id'=>$user->id,'date'=>now()->toISOString(),
+                    'motif'=>$review['motif_ecart'] ?? null];
                 if ($wasActive && $course->isDirty('statut_enum') && $vehicleId) {
                     $distance = $course->Distance_Km ?: $course->itinerary?->distance_km_estimee;
                     if ($distance > 0) {
@@ -560,6 +663,9 @@ class CourseControlleur extends Controller
                 $course->terminee_le = $course->arrivee_confirme_le;
                 $course->commission_salarie = $driver->type_contrat === 'salarie'
                     ? round((float) $course->montant_agence * (float) $driver->commission / 100, 2) : null;
+            }
+            if ($active && (!$wasActive || $changed)) {
+                $course->plan_sieges = ['capacite'=>(int)$limit] + ($selected?->plan_sieges ?? []);
             }
             $course->save();
             if ($status === 'termine') {

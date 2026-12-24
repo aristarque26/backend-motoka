@@ -202,6 +202,92 @@ class ChauffeurController extends Controller
         return $account;
     }
 
+    private function performanceScope(Request $request, User $account)
+    {
+        $actor = $request->user();
+        abort_unless($account->Idagence && $account->chauffeur &&
+            $account->chauffeur->Idagence == $account->Idagence, 404);
+        $query = DB::table('courses as c')->where('c.Idagence', $account->Idagence)
+            ->where('c.statut_enum', 'termine');
+        if ($actor->role_enum === 'adminSuccursale') {
+            $branch = $actor->Idsuccursale;
+            abort_unless($branch, 403);
+            $query->where(fn ($q) => $q->where('c.Idsuccursale', $branch)->orWhere('c.Idsuccursale_arrivee', $branch));
+        }
+        return $query;
+    }
+
+    public function evaluate(Request $request, int $id, int $course)
+    {
+        return DB::transaction(function () use ($request, $id, $course) {
+            $account = $this->account($request, $id, true);
+            $data = $request->validate(['note'=>'required|integer|between:1,5','commentaire'=>'nullable|string|max:500']);
+            $driver = $account->chauffeur;
+            $trip = $this->performanceScope($request, $account)->where('c.Idchauffeur', $driver->Idchauffeur)
+                ->where('c.Idcource', $course)->lockForUpdate()->first();
+            abort_unless($trip, 404, 'Course terminée introuvable pour ce chauffeur.');
+            abort_if(DB::table('driver_reviews')->where('course_id', $course)->exists(), 409, 'Course déjà évaluée.');
+            DB::table('driver_reviews')->insert($data + [
+                'course_id'=>$course, 'author_id'=>$request->user()->id, 'created_at'=>now(),
+            ]);
+            $average = DB::table('driver_reviews as r')->join('courses as c','c.Idcource','=','r.course_id')
+                ->where('c.Idchauffeur',$driver->Idchauffeur)->where('c.Idagence',$account->Idagence)->avg('r.note');
+            $driver->update(['NoteMoyenne'=>round($average, 2)]);
+            return response()->json(['note'=>(int)$data['note']], 201);
+        });
+    }
+
+    public function performance(Request $request, int $id)
+    {
+        $account = $this->account($request, $id);
+        $request->validate(['page'=>'integer|min:1','filtre'=>'in:toutes,attente,notees']);
+        $scope = $this->performanceScope($request, $account)
+            ->leftJoin('driver_reviews as r','r.course_id','=','c.Idcource');
+        $mine = (clone $scope)->where('c.Idchauffeur',$account->chauffeur->Idchauffeur);
+        $deadline = match (DB::getDriverName()) {
+            'sqlite' => "datetime(c.departureTime, '+15 minutes')",
+            'pgsql' => "c.departureTime + interval '15 minutes'",
+            default => 'DATE_ADD(c.departureTime, INTERVAL 15 MINUTE)',
+        };
+        $actual = 'COALESCE(c.depart_signale_le,c.depart_confirme_le)';
+        $stats = (clone $mine)->selectRaw("COUNT(*) AS total, COUNT(r.note) AS notes, ROUND(AVG(r.note),2) AS moyenne,
+            COUNT(CASE WHEN c.departureTime IS NOT NULL THEN $actual END) AS mesures,
+            COUNT(CASE WHEN $actual <= $deadline THEN 1 END) AS ponctuels")->first();
+
+        // Four consecutive seven-day periods, including today in Lubumbashi.
+        $end = now('Africa/Lubumbashi')->addDay()->startOfDay()->utc();
+        $weeks = [];
+        for ($i = 0; $i < 4; $i++) {
+            $start = $end->copy()->subDays(7);
+            $weeks[] = (clone $mine)->where('c.arrivee_confirme_le','>=',$start)
+                ->where('c.arrivee_confirme_le','<',$end)->count();
+            $end = $start;
+        }
+        $branch = $request->user()->role_enum === 'adminSuccursale';
+        $ranking = $scope->join('chauffeurs as d','d.Idchauffeur','=','c.Idchauffeur')
+            ->join('users as u','u.id','=','d.Idutilisateur')
+            ->where('u.Idagence',$account->Idagence)->where('d.Idagence',$account->Idagence)
+            ->where('u.role_enum','chauffeur')->where('u.est_actif',true)
+            ->when($branch, fn ($q) => $q->where('u.Idsuccursale',$account->Idsuccursale))
+            ->whereNotNull('r.note')->groupBy('u.id','u.name')
+            ->selectRaw('u.id, u.name, ROUND(AVG(r.note),2) AS moyenne, COUNT(*) AS notes')
+            ->orderByDesc('moyenne')->orderByDesc('notes')->orderBy('u.id')->limit(10)->get();
+
+        $history = $mine->when($request->filtre === 'attente', fn ($q) => $q->whereNull('r.note'))
+            ->when($request->filtre === 'notees', fn ($q) => $q->whereNotNull('r.note'))
+            ->orderByDesc('c.arrivee_confirme_le')->orderByDesc('c.Idcource')
+            ->paginate(5,['c.Idcource','c.nomCourse','c.AdresseDepart','c.AdresseArrive','c.arrivee_confirme_le',
+                'r.note','r.commentaire','r.created_at as evalue_le'])
+            ->through(function ($row) {
+                foreach (['arrivee_confirme_le','evalue_le'] as $field) {
+                    if ($row->$field) $row->$field = \Illuminate\Support\Carbon::parse($row->$field)->toISOString();
+                }
+                return $row;
+            });
+        return ['stats'=>$stats,'semaines'=>array_reverse($weeks),'classement'=>$ranking,
+            'perimetre'=>$branch ? 'succursale' : 'agence','historique'=>$history];
+    }
+
     public function courses(Request $request, int $id)
     {
         $account = $this->account($request, $id);

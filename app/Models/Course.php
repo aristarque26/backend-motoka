@@ -14,7 +14,7 @@ class Course extends Model
     protected $keyType = 'int';
 
     protected $fillable = [
-        'nomCourse',
+        'nomCourse', 'publiee', 'marge_guichet',
         'type_course',
         'Iditinerary',
         'departureTime', 'arrivalTime',
@@ -52,9 +52,12 @@ class Course extends Model
         return $this->belongsTo(Succursale::class, 'Idsuccursale_arrivee', 'Idsuccursale');
     }
 
-    protected $hidden = ['commission_salarie'];
+    protected $hidden = ['bilan_cloture','commission_salarie','depart_reference','arrivee_reference'];
 
     protected $casts = [
+        'bilan_cloture'=>'array',
+        'publiee' => 'boolean', 'marge_guichet' => 'integer',
+        'plan_sieges' => 'array',
         'passages' => 'array',
         'depart_signale_le' => 'datetime', 'arrivee_signale_le' => 'datetime',
         'depart_confirme_le' => 'datetime', 'arrivee_confirme_le' => 'datetime',
@@ -89,6 +92,27 @@ class Course extends Model
     public function client()
     {
         return $this->belongsTo(Client::class, 'Idclient', 'Idclient');
+    }
+
+    public function scopeWithSeatAvailability($query)
+    {
+        return $query->addSelect(['courses.Idvehicule','courses.passengers'])
+            ->with('vehicule:Idvehicule,CapacitePassagers,Capacite,plan_sieges')
+            ->withSum(['passagers as places_prises' => fn ($q) => $q->whereNull('annule_le')
+                ->where(fn ($p) => $p->whereNull('echeance_le')->orWhere('echeance_le','>',now())
+                    ->orWhereNotNull('billet')->orWhere('tarif_paye','>',0))], 'nombre_sieges');
+    }
+
+    public function availableSeats(): ?int
+    {
+        $capacity = $this->seatLimit();
+        $blocked = count($this->vehicule?->plan_sieges['bloques'] ?? []);
+        return $capacity ? max(0, $capacity - $blocked - (int)$this->places_prises) : null;
+    }
+
+    public function counterDeadline()
+    {
+        return $this->departureTime?->copy()->subMinutes($this->marge_guichet ?? 120);
     }
 
     public function seatLimit(): int
@@ -127,6 +151,11 @@ class Course extends Model
         foreach ($items as $item) {
             if ($this->colis()->whereKey($item->getKey())->exists()) {
                 continue;
+            }
+            abort_if($item->Idsuccursale_destination && $item->Idsuccursale_destination != $this->Idsuccursale_arrivee,
+                422, 'La destination du colis ne correspond pas à la succursale d’arrivée de la course.');
+            if (!$item->Idsuccursale_destination && $this->Idsuccursale_arrivee) {
+                $item->update(['Idsuccursale_destination'=>$this->Idsuccursale_arrivee]);
             }
             abort_if($item->statut_enum !== 'enregistre' ||
                 $item->courses()->where('courses.statut_enum', '!=', 'annulee')->exists(), 409, 'Colis déjà affecté.');

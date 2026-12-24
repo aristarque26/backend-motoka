@@ -14,10 +14,10 @@ class Passager extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
-    protected $hidden = ['reference'];
+    protected $hidden = ['reference','traveller_id','booking_key'];
 
     protected $fillable = [
-        'reference', 'tarif_unitaire', 'sieges',
+        'reference', 'duree_minutes', 'echeance_le', 'tarif_unitaire', 'sieges',
         'nomPassager',
         'telephone',
         'nombre_sieges',
@@ -28,14 +28,24 @@ class Passager extends Model
     ];
 
     protected $casts = [
+        'conditions_vente'=>'array',
         'sieges' => 'array', 'embarque_le' => 'datetime',
         'tarif_unitaire' => 'decimal:2',
-        'annule_le' => 'datetime',
+        'au_guichet'=>'boolean', 'annule_le' => 'datetime', 'expire_le' => 'datetime', 'echeance_le' => 'datetime', 'duree_minutes' => 'integer',
         'nombre_sieges' => 'integer',
         'tarif_paye' => 'decimal:2',
     ];
 
     protected $with = ['voyageurs'];
+
+    public static function expireDue(?int $courseId = null): int
+    {
+        $now = now();
+        return self::query()->when($courseId !== null, fn ($q) => $q->where('Idcource', $courseId))
+            ->where('echeance_le', '<=', $now)->whereNull('annule_le')->whereNull('billet')
+            ->whereNotNull('tarif_unitaire')->where('tarif_paye', 0)
+            ->update(['annule_le'=>$now, 'expire_le'=>$now, 'echeance_le'=>null]);
+    }
 
     public function voyageurs()
     {

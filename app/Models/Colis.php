@@ -14,10 +14,10 @@ class Colis extends Model
     public $incrementing = true;
     protected $keyType = 'int';
 
-    protected $hidden = ['Otp_valide', 'Otp_genere', 'essais_otp', 'reference'];
+    protected $hidden = ['Otp_valide', 'Otp_genere', 'essais_otp', 'reference', 'reprise_paiement'];
 
     protected $fillable = [
-        'telephone_destinataire', 'tarif_kg', 'reference',
+        'payeur', 'telephone_destinataire', 'tarif_kg', 'reference',
         'nomExpediteur',
         'TelephoneExpedit',
         'nomDestinateur',
@@ -32,13 +32,14 @@ class Colis extends Model
         'prix',
         'devise',
         'methode_calcul_prix',
-        'Idsuccursale',
+        'Idsuccursale', 'Idsuccursale_destination',
         'Idpassager',
         'Idclient',
         'Idagence'
     ];
 
     protected $casts = [
+        'paye_centimes' => 'integer', 'reprise_paiement'=>'array',
         'recu_le' => 'datetime',
         'Otp_genere' => 'datetime',
         'tarif_kg' => 'decimal:2',
@@ -47,6 +48,11 @@ class Colis extends Model
     ];
 
     // Relations
+    public function destination()
+    {
+        return $this->belongsTo(Succursale::class, 'Idsuccursale_destination', 'Idsuccursale');
+    }
+
     public function passager()
     {
         return $this->belongsTo(Passager::class, 'Idpassager', 'Idpassager');

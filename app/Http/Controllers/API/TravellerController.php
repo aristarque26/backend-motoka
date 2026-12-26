@@ -4,6 +4,7 @@ namespace App\Http\Controllers\API;
 
 use App\Models\Course;
 use App\Services\Inbox;
+use App\Services\Redemption;
 use App\Models\Passager;
 use App\Models\Traveller;
 use App\Services\AllocatesSeats;
@@ -85,11 +86,12 @@ final class TravellerController
 
     public function seatMap(Request $request, int $id)
     {
-        $this->actor($request);
+        $actor=$this->actor($request);
         $trip = PublicTripController::published()->whereKey($id)->firstOrFail();
         Passager::expireDue($id);
         $rules = \App\Services\SalesRules::current($trip->Idagence);
-        return ['conditions'=>$rules,'limite_guichet'=>\App\Services\SalesRules::deadline($trip,$rules)->toISOString(),
+        return ['offres'=>Redemption::options($actor->id,$trip->Idagence,$trip->tarif),
+            'conditions'=>$rules,'limite_guichet'=>\App\Services\SalesRules::deadline($trip,$rules)->toISOString(),
             'guichet'=>$trip->origine?->nom, 'adresse'=>$trip->origine?->adresse,
             'capacite'=>$trip->seatLimit(),'plan'=>$trip->vehicule?->plan_sieges,
             'occupes'=>$trip->passagers()->whereNull('annule_le')->without('voyageurs')->get(['sieges'])
@@ -102,6 +104,7 @@ final class TravellerController
     {
         $actor = $this->actor($request);
         $data = $request->validate([
+            ...Redemption::RULES,
             'version_conditions'=>'sometimes|integer|min:0','voyage'=>'required|integer|min:1','reference'=>'required|string|max:64|min:8|alpha_dash:ascii',
             'sieges'=>'required|array|list|min:1|max:20','sieges.*'=>'required|integer|min:1|distinct',
             'noms'=>'required|array|list|min:1|max:20','noms.*'=>'required|string|max:100',
@@ -113,9 +116,11 @@ final class TravellerController
             $actor = Traveller::lockForUpdate()->findOrFail($actor->id);
             $existing = $actor->bookings()->where('booking_key',$data['reference'])->first();
             if ($existing) {
+                abort_if((bool)$existing->avantage!==isset($data['avantage']),409,'Réservation déjà enregistrée avec un autre tarif.');
+                if ($existing->avantage) Redemption::checkChoice($existing->avantage,$data['avantage']);
                 abort_if($existing->Idcource != $data['voyage'] || $existing->sieges !== $numbers ||
                     $existing->voyageurs->pluck('nom')->all() !== $data['noms'] ||
-                    $existing->tarif_unitaire != $data['tarif_cdf'] || $existing->annule_le ||
+                    ($existing->avantage['initial']??round($existing->tarif_unitaire*100)) != round($data['tarif_cdf']*100) || $existing->annule_le ||
                     $existing->echeance_le?->lte(now()),409,'Référence déjà utilisée. Consultez Mes voyages.');
                 return ['id'=>$existing->getKey(),'echeance_le'=>$existing->echeance_le];
             }
@@ -143,10 +148,36 @@ final class TravellerController
             $row->au_guichet = true;
             $row->booking_key = $data['reference'];
             $row->save();
+            if (isset($data['avantage'])) Redemption::apply($row,$data['avantage']);
             $this->assign($row,array_slice($data['noms'],1));
-            Inbox::counter($course,$row->getKey());
+            Inbox::counter($course,$row->getKey(),false,$row->tarif_unitaire==0);
             return response()->json(['id'=>$row->getKey(),'echeance_le'=>$row->echeance_le],201);
         },3);
+    }
+
+    public function reward(Request $request,int $id)
+    {
+        $owner=$this->actor($request)->id;
+        $input=$request->isMethod('post')?$request->validate(
+            ['avantage'=>'required|array:id,version,net']+Redemption::RULES):null;
+        return DB::transaction(function() use ($owner,$id,$input) {
+            $actor=Traveller::lockForUpdate()->findOrFail($owner);
+            $booking=$actor->bookings()->without('voyageurs')->findOrFail($id);
+            $course=Course::lockForUpdate()->findOrFail($booking->Idcource);
+            $row=$actor->bookings()->lockForUpdate()->findOrFail($id);
+            abort_if($course->statut_enum!=='en_attente' || $course->depart_signale_le ||
+                $row->annule_le || $row->billet || !$row->echeance_le?->isFuture() ||
+                $row->nombre_sieges!==1 || !$row->au_guichet,409,'Réservation non modifiable.');
+            if ($input) {
+                $alreadyApplied=(bool)$row->avantage;
+                Redemption::apply($row,$input['avantage']);
+                if (!$alreadyApplied) Inbox::counter($course,$id,false,$row->tarif_unitaire==0,true);
+                return response()->noContent();
+            }
+            return response()->json(['offres'=>$row->avantage?[]:
+                Redemption::options($owner,$row->Idagence,$row->tarif_unitaire)])
+                ->header('Cache-Control','private, no-store');
+        });
     }
 
     public function index(Request $request)
@@ -166,7 +197,7 @@ final class TravellerController
                 'depart'=>$trip->origine?->ville,'arrivee'=>$trip->destination?->ville,
                 'course'=>$trip->getKey(),'arrivee_le'=>$trip->arrivalTime,'plaque'=>$trip->vehicule?->immatriculation,
                 'depart_le'=>$trip->departureTime,'echeance_le'=>$state==='attente' ? $row->echeance_le : null,
-                'tarif_cdf'=>$row->tarif_unitaire,'paye_cdf'=>$row->tarif_paye,
+                'avantage'=>$row->avantage,'tarif_cdf'=>$row->tarif_unitaire,'paye_cdf'=>$row->tarif_paye,
                 'voyageurs'=>$row->voyageurs->map(fn ($v)=>[
                     'id'=>$v->getKey(),'paye_centimes'=>(int)$v->paye_centimes,'nom'=>$v->nom,'siege'=>$v->siege,'embarque'=>!!$v->embarque_le,
                     'billet'=>$valid && !$v->embarque_le ? $v->billet : null,
@@ -186,7 +217,7 @@ final class TravellerController
             ->with(['course.origine','course.destination'])->orderBy('echeance_le')->get()
             ->map(fn ($row) => ['id'=>$row->getKey(),'depart'=>$row->course->origine?->ville,
                 'arrivee'=>$row->course->destination?->ville,'depart_le'=>$row->course->departureTime,
-                'echeance_le'=>$row->echeance_le]) : null;
+                'gratuit'=>$row->tarif_unitaire==0,'echeance_le'=>$row->echeance_le]) : null;
         return ['pending'=>$pending,'wallet'=>$wallet,'data'=>$page->items(),'current_page'=>$page->currentPage(),'last_page'=>$page->lastPage()];
     }
 

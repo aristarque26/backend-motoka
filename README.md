@@ -285,3 +285,82 @@ Appliquer la migration `2026_12_24_000016_agency_documents`. Ouvrir Plus → Ide
 ## Règles commerciales — phase K
 
 Appliquer la migration `2026_12_24_000017_commercial_rules` et mettre à jour les clients de réservation avant de publier les premières conditions. Plus → Règles commerciales permet de régler le délai de réservation en ligne, le minimum à encaisser au guichet, les limites d’embarquement, d’annulation et de modification, le poids maximal par colis et les consignes de transport et de report. Par défaut le paiement au guichet reste intégral. Les nouvelles conditions ne remplacent pas celles des dossiers antérieurs. Voir la phase K de la documentation API.
+
+## Phase L — Annuaire des agences
+
+Depuis **Voyageur → Agences de transport**, recherchez une agence ou une ville, consultez les trajets, les conditions et les départs, puis sélectionnez une course pour réserver. Les favoris sont liés au compte voyageur. Une agence sans départ public à venir disparaît temporairement de l’annuaire et de la liste des favoris, sans effacer la préférence.
+
+Dans **Plus → Identité de l’agence**, l’administrateur peut renseigner une présentation publique et autoriser la diffusion du logo. Après remplacement, vérifier le choix de visibilité avant de confirmer. La couleur de l’agence s’applique à sa fiche. Le reste de l’espace public conserve la marque Motoka.
+
+Appliquer la migration `2026_12_26_000018_agency_directory` avec `php artisan migrate` côté serveur avant de déployer la mise à jour mobile.
+
+## Phase M — Fidélisation et avis
+
+Appliquer la migration `2026_12_26_000019_agency_reviews` avec `php artisan migrate` avant la mise à jour mobile.
+
+- **Voyageur → Mes voyages → Voyages terminés** permet de filtrer par agence et de donner une note de 1 à 5 avec un commentaire facultatif de 400 caractères maximum. Le compte qui a réservé peut envoyer un seul avis par course terminée, si au moins un billet de sa réservation active a été contrôlé.
+- **Voyageur → Alertes** affiche jusqu’à dix départs encore publics, publiés ou republiés depuis l’ajout aux favoris. Actualisation chaque minute dans l’espace voyageur ouvert. Le compteur indique les alertes disponibles, y compris celles déjà consultées. Aucune notification système en arrière-plan pour ces départs.
+- **Plus → Identité de l’agence → Satisfaction des voyageurs** affiche la moyenne, le nombre d’avis et les commentaires par pages de dix pour l’administrateur de l’agence et le super administrateur. Les coordonnées et les identifiants des voyageurs sont exclus de la réponse.
+
+## Phase N1 à N3 — Fidélité par agence
+
+Appliquer la migration `2026_12_26_000020_agency_loyalty` avec `php artisan migrate` avant le déploiement.
+
+- **Plus → Fidélité voyageurs** permet au super administrateur et à l’administrateur de l’agence de configurer les crédits. Programme initialement désactivé. Les réglages proposés sont 10 points par voyage et une validité de 12 mois.
+- À la confirmation de l’arrivée, le compte voyageur qui a réservé reçoit un crédit par course si au moins un billet de sa réservation non annulée est payant, intégralement payé et contrôlé. Les réservations de groupe donnent un seul crédit. Aucun rattrapage pour les courses déjà clôturées.
+- **Espace voyageur → Profil → Ma fidélité** présente les soldes par agence et l’historique paginé. La désactivation suspend les crédits futurs. Chaque crédit garde sa date d’expiration initiale et reste dans l’historique après expiration.
+- Le cumul et la consultation des points sont complétés par les règles de la phase N5.
+
+## N4 — Catalogue des récompenses
+
+Appliquer la migration `2026_12_26_000021_loyalty_rewards` avec `php artisan migrate` avant le déploiement mobile.
+
+Dans **Plus → Fidélité voyageurs → Catalogue des récompenses**, choisir **Ajouter une récompense** ou toucher une offre pour la modifier. Définir un nom, un avantage et un seuil de points. La visibilité est désactivée par défaut. Pour retirer une offre du catalogue voyageur, désactiver sa visibilité et enregistrer.
+
+Dans **Profil → Ma fidélité**, chaque carte affiche les offres visibles de son agence par ordre de points croissant, avec la progression vers chaque seuil. Un programme suspendu masque les récompenses. Atteindre un palier ne débite aucun point et ne change pas le prix du billet.
+
+## N5 — Utiliser des points pour une réservation individuelle
+
+Appliquer `2026_12_26_000022_loyalty_redemptions` via `php artisan migrate` avant la mise à jour du mobile. Ne pas retirer la migration sur une base contenant des utilisations de points sans préserver les débits et les tarifs d’origine.
+
+1. Le voyageur choisit un siège puis une offre de l’agence. Il vérifie la réduction, le nouveau total et son solde avant de confirmer. Une seule offre est autorisée sur un dossier individuel en CDF.
+2. Pour un dossier déjà réservé et encore impayé, le titulaire ouvre **Mes voyages → Utiliser mes points au guichet** et confirme sur son appareil. L’agent actualise ensuite la réservation. Il ne peut pas dépenser les points du voyageur à sa place.
+3. Le guichet encaisse le tarif réduit ou l’acompte calculé sur ce tarif. Pour une remise totale, il émet le billet sans règlement. Le délai de retrait reste applicable.
+4. Les points sont réservés dès la confirmation de l’offre, en commençant par les crédits qui expirent le plus tôt. L’émission du billet rend le débit définitif tant que la réservation reste valide. Une expiration ou une annulation acceptée libère les points encore valides. Un remboursement seul ne libère pas les points.
+
+## N6 — Statistiques de fidélité
+
+Dans **Plus → Fidélité voyageurs**, les onglets **Statistiques**, **Programme** et **Récompenses** séparent le suivi des résultats et les réglages. L’administrateur de l’agence et le super administrateur peuvent consulter le cumul depuis le premier crédit, même si le programme est suspendu. Le bouton d’actualisation recalcule les indicateurs.
+
+- Un membre est un compte ayant reçu des points dans l’agence. Le taux de retour mesure la part des membres crédités sur au moins deux courses distinctes. Il reste indéfini si le programme n’a aucun membre.
+- Les points distribués se répartissent entre disponibles, réservés, consommés et expirés. Une réservation sans billet ne bloque les points que jusqu’à son échéance. L’expiration concerne uniquement le reliquat des crédits.
+- Les remises comprennent les trajets offerts et les réductions sur les billets émis, hors réservations annulées. Chaque billet compte une fois même si plusieurs crédits ont servi à financer sa remise.
+- Les deux classements montrent les dix premiers voyageurs par nombre de voyages crédités et les dix premières versions d’offres par nombre de billets. Les versions sont séparées pour préserver les anciennes conditions.
+
+Aucune nouvelle migration pour N6. Les migrations de fidélité jusqu’à `000022_loyalty_redemptions` doivent être appliquées.
+
+## N7 — Impact financier de la fidélité
+
+Dans **Finances → Bilan → Analyser la rentabilité**, choisir **CDF**, puis ouvrir **Impact de la fidélité**. Le périmètre suit les droits de l’administrateur et les filtres d’agence et de succursale de départ.
+
+Le rapport sélectionne les courses avec au moins un dossier fidélité, y compris un dossier annulé ou expiré. Les dates portent sur le départ prévu, en heure de Lubumbashi. Pour chaque course, il reprend tous les billets émis et non annulés en CDF, y compris ceux au plein tarif, et toutes les écritures en CDF liées à cette course. Le bilan général utilise les dates des écritures. Ces deux vues peuvent donc porter sur des mouvements différents.
+
+- Le tarif brut correspond au tarif net des billets augmenté des remises. La valeur faciale des trajets offerts est déjà incluse dans les remises.
+- Le résultat comptabilisé correspond aux recettes de l’agence moins les charges affectées à la course. Les remises ne sont jamais déduites une seconde fois. La part de l’agence peut différer du tarif net selon le contrat du chauffeur.
+- Les remboursements portent sur les dossiers fidélité. Le rapport distingue les points restitués à la libération de la réservation et ceux déjà expirés à cette date. Un même point peut être réutilisé puis restitué plusieurs fois.
+- **À vérifier** limite les totaux et la liste aux courses présentant des écarts. Ouvrir une course pour retrouver les numéros de réservation et les motifs. Aucune correction automatique des écritures.
+- Le bilan de course affiche les remises et la valeur des trajets offerts lors du contrôle avant clôture. Les anciens bilans archivés restent inchangés.
+
+Aucune migration supplémentaire pour N7 après la migration de N5.
+
+## N8 — Alertes de fidélité
+
+Appliquer la migration `2026_12_26_000023_loyalty_alerts` avec `php artisan migrate` avant de mettre à jour le mobile.
+
+Dans **Espace voyageur → Alertes → Fidélité**, ouvrir les préférences pour choisir les catégories. Toucher une alerte pour la marquer comme lue ou utiliser l’action de lecture groupée. Le bouton des cartes ouvre directement **Profil → Ma fidélité**.
+
+- Le compte conserve les préférences et la lecture. Les six catégories sont activées au départ. Le compteur de fidélité indique les alertes non lues du flux courant.
+- Le flux est synchronisé chaque minute dans l’espace voyageur actif. Il inclut les gains, utilisations et restitutions des 30 derniers jours, les récompenses accessibles, le prochain palier atteignable en un voyage crédité et les points disponibles expirant dans les sept jours.
+- Seule l’émission du billet confirme l’utilisation des points. Après annulation ou expiration du dossier, seuls les points encore valides au moment de la libération sont signalés comme restitués.
+- Sur une version native compatible, le voyageur peut autoriser un rappel local la veille de l’expiration à 9 h, heure de Lubumbashi. Le rappel est regroupé par date, sans montant ni nom sur l’écran verrouillé. Les dix prochaines dates sont programmées après synchronisation. La déconnexion les supprime.
+- Expo Go et le web conservent le flux dans l’application. Les rappels locaux dépendent de la dernière synchronisation et des autorisations de l’appareil. Les autres événements ne déclenchent pas de push distant.

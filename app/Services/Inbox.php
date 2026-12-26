@@ -72,10 +72,11 @@ class Inbox
         }
     }
 
-    public static function counter(Course $course, int $id, bool $cancelled = false): void
+    public static function counter(Course $course, int $id, bool $cancelled = false, bool $free = false, bool $updated = false): void
     {
         self::send(self::managers($course->Idagence, [$course->Idsuccursale]), 'course', $course->getKey(),
-            $cancelled ? 'Réservation annulée' : 'Paiement attendu au guichet',
+            $cancelled ? 'Réservation annulée' : ($free ? 'Billet gratuit à émettre' :
+                ($updated ? 'Tarif réduit · Actualisez le guichet' : 'Paiement attendu au guichet')),
             'Réservation #'.$id.' · '.$course->nomCourse);
     }
 

@@ -70,6 +70,9 @@ class PassagerController extends Controller
             $person->billet ??= 'MTK-'.strtoupper(bin2hex(random_bytes(8)));
             $person->save();
         }
+        if (!$row->billet && $row->avantage) {
+            $row->avantage = $row->avantage + ['emis_le'=>now()->toDateTimeString()];
+        }
         $row->billet = $row->voyageurs->firstOrFail()->billet;
     }
 
@@ -87,6 +90,7 @@ class PassagerController extends Controller
         $refund = $in['nature'] === 'remboursement';
         abort_if($refund && $request->user()->role_enum === 'dispatcher', 403);
         return DB::transaction(function () use ($request, $booking, $id, $in, $refund) {
+            if ($booking->traveller_id) \App\Models\Traveller::lockForUpdate()->findOrFail($booking->traveller_id);
             $course = $this->courses($request)->lockForUpdate()->findOrFail($booking->Idcource);
             $row = $course->passagers()->lockForUpdate()->findOrFail($id);
             $operatorCancellation = $refund && $request->boolean('annulation_agence');
@@ -114,6 +118,8 @@ class PassagerController extends Controller
                     !$row->echeance_le?->isFuture() || $course->depart_signale_le,409,
                     'Réservation expirée, annulée ou déjà traitée.');
                 $total = (int)round($row->tarif_unitaire * 100) * $row->nombre_sieges;
+                abort_if($request->has('total_attendu') && $request->integer('total_attendu')!==$total,
+                    409,'Tarif modifié. Actualisez la réservation avant encaissement.');
                 $percent = $row->conditions_vente['acompte'] ?? 100;
                 $minimum = intdiv($total*$percent+99,100);
                 abort_if($refund || $fields['voyageur_id'] || $in['mode'] !== 'especes' ||
@@ -293,6 +299,7 @@ class PassagerController extends Controller
     {
         $passenger = $this->visible($request)->findOrFail($id);
         return DB::transaction(function () use ($request, $passenger, $action) {
+            if ($passenger->traveller_id) \App\Models\Traveller::lockForUpdate()->findOrFail($passenger->traveller_id);
             $course = $this->courses($request)->lockForUpdate()->findOrFail($passenger->Idcource);
             Passager::expireDue($course->getKey());
             $row = $course->passagers()->lockForUpdate()->findOrFail($passenger->getKey());

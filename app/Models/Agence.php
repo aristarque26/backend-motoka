@@ -32,7 +32,7 @@ class Agence extends Model
         'IdAbonnement'
     ];
 
-    protected $hidden = ['password','documents_commerciaux','conditions_vente'];
+    protected $hidden = ['password','documents_commerciaux','conditions_vente','programme_fidelite'];
 
     protected $casts = [
         'conditions_vente'=>'array',

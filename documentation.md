@@ -631,7 +631,7 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | POST | `/api/agences/{id}/documents/apercu` | Session | `CommercialDocumentController@preview` |
 | GET | `/api/agences/{id}/conditions` | Session | `SalesRulesController@index` |
 | POST | `/api/agences/{id}/conditions` | Session | `SalesRulesController@save` |
-| GET | `/api/agences/{id}/identite` | Session | `DocumentController@identity` | Session | `DocumentController@identity` |
+| GET | `/api/agences/{id}/identite` | Session | `DocumentController@identity` |
 | POST | `/api/agences/{id}/identite` | Session | `DocumentController@saveIdentity` |
 | POST | `/api/documents/logo/{id}` | Session | `DocumentController@logo` |
 | GET | `/api/documents/{type}/{id?}` | Session | `DocumentController@download` |
@@ -653,6 +653,7 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | POST | `/api/finances/controle/{id}` | Session | `ControlController@decide` |
 | GET | `/api/finances/budgets` | Session | `BudgetController@index` |
 | POST | `/api/finances/budgets` | Session | `BudgetController@save` |
+| GET | `/api/finances/fidelite` | Session | `ProfitController@loyalty` |
 | GET | `/api/finances/rentabilite` | Session | `ProfitController@index` |
 | GET | `/api/flotte` | Session | `PositionController@fleet` |
 | GET | `/api/itineraries` | Session | `ItineraryController@index` |
@@ -706,9 +707,28 @@ Relevé par `php artisan route:list --path=api --json`. Les 124 déclarations in
 | POST | `/api/voyageur/deconnexion` | Voyageur | `TravellerController@logout` |
 | GET | `/api/voyageur/voyages/{id}/sieges` | Voyageur | `TravellerController@seatMap` |
 | GET | `/api/voyageur/reservations/{id}/billets/{person}` | Voyageur | `TravellerController@ticket` |
+| GET | `/api/voyageur/reservations/{id}/recompenses` | Voyageur | `TravellerController@reward` |
+| POST | `/api/voyageur/reservations/{id}/recompenses` | Voyageur | `TravellerController@reward` |
 | GET | `/api/voyageur/reservations` | Voyageur | `TravellerController@index` |
 | POST | `/api/voyageur/reservations` | Voyageur | `TravellerController@store` |
 | DELETE | `/api/voyageur/reservations/{id}` | Voyageur | `TravellerController@cancel` |
+| GET | `/api/agences/{id}/fidelite` | Session | `LoyaltyController@show` |
+| PUT | `/api/agences/{id}/fidelite` | Session | `LoyaltyController@save` |
+| GET | `/api/agences/{id}/fidelite/statistiques` | Session | `LoyaltyController@stats` |
+| GET | `/api/agences/{id}/fidelite/recompenses` | Session | `LoyaltyController@rewards` |
+| POST | `/api/agences/{id}/fidelite/recompenses` | Session | `LoyaltyController@saveReward` |
+| PUT | `/api/agences/{id}/fidelite/recompenses/{reward}` | Session | `LoyaltyController@saveReward` |
+| GET | `/api/voyageur/fidelite/alertes` | Voyageur | `LoyaltyController@alerts` |
+| PATCH | `/api/voyageur/fidelite/alertes` | Voyageur | `LoyaltyController@updateAlerts` |
+| GET | `/api/voyageur/fidelite` | Voyageur | `LoyaltyController@wallet` |
+| GET | `/api/voyageur/nouveautes` | Voyageur | `AgencyDirectoryController@departures` |
+| GET | `/api/voyageur/historique` | Voyageur | `AgencyDirectoryController@history` |
+| POST | `/api/voyageur/historique/{id}/avis` | Voyageur | `AgencyDirectoryController@review` |
+| GET | `/api/agences/{id}/avis` | Session | `AgencyDirectoryController@reviews` |
+| GET | `/api/annuaire` | Public | `AgencyDirectoryController@index` |
+| GET | `/api/annuaire/{id}` | Public | `AgencyDirectoryController@show` |
+| GET | `/api/voyageur/favoris` | Voyageur | `AgencyDirectoryController@favorites` |
+| PUT | `/api/voyageur/favoris/{id}` | Voyageur | `AgencyDirectoryController@favorite` |
 | GET | `/api/voyages` | Public | `PublicTripController` |
 | GET | `/api/test` | Public | `Closure` |
 | GET | `/api/transactions-finances` | Session | `TransactionFinanceController@index` |
@@ -972,3 +992,150 @@ GET et POST `/api/agences/{id}/conditions` sont réservés à l’administrateur
 Avant la confirmation, GET `/api/voyageur/voyages/{id}/sieges` fournit conditions et limite_guichet. Afficher les conditions, puis envoyer conditions.version dans version_conditions sur POST `/api/voyageur/reservations`. En cas de changement (409), recharger les sièges et demander une nouvelle confirmation. Les anciens clients sans version ne peuvent réserver que si la version vaut zéro. L’échéance renvoyée à la création fait foi. Les réservations gardent leurs propres conditions, disponibles dans conditions côté voyageur et conditions_vente côté équipe. Les dossiers antérieurs sans conditions conservent le fonctionnement historique.
 
 Pour supprimer un départ à l’initiative de l’agence après la limite client, seuls adminAgence et superAdmin peuvent envoyer annulation_agence à true avec nature remboursement et motif de 3 à 220 caractères sur POST `/api/passagers/{id}/reglements`. Cette exception exige une course en attente sans départ signalé ni confirmé et un dossier sans embarquement. Elle est journalisée. Après remboursement, annuler séparément la course.
+
+## Phase L — Annuaire des agences
+
+Depuis **Voyageur → Agences de transport**, recherchez une agence ou une ville, consultez les trajets, les conditions et les départs, puis sélectionnez une course pour réserver. Les favoris sont liés au compte voyageur. Une agence sans départ public à venir disparaît temporairement de l’annuaire et de la liste des favoris, sans effacer la préférence.
+
+Dans **Plus → Identité de l’agence**, l’administrateur peut renseigner une présentation publique et autoriser la diffusion du logo. Après remplacement, vérifier le choix de visibilité avant de confirmer. La couleur de l’agence s’applique à sa fiche. Le reste de l’espace public conserve la marque Motoka.
+
+- `GET /api/annuaire?q=Beni&page=1` renvoie 12 agences par page. La recherche porte sur le nom et les villes desservies.
+- `GET /api/annuaire/{id}` ajoute les conditions, le logo PNG en URI de données ou null et jusqu’à 12 trajets distincts. Une agence hors annuaire renvoie 404. Utiliser `GET /api/voyages?agence=42` pour paginer les départs de cette agence.
+- Avec le jeton voyageur, `GET /api/voyageur/favoris` renvoie les identifiants. Ajouter `?liste=1&q=Beni&page=1` pour obtenir les fiches paginées. Envoyer `{"favori":true}` ou `{"favori":false}` à `PUT /api/voyageur/favoris/{id}` pour définir la préférence.
+- L’identité accepte aussi `presentation_publique` (400 caractères maximum) et `logo_public` (booléen). Lors du remplacement du logo, transmettre explicitement son autorisation de publication. Conserver la nouvelle version pour la prochaine modification.
+
+## Phase M — Fidélisation et avis
+
+Appliquer la migration `2026_12_26_000019_agency_reviews` avec `php artisan migrate` avant la mise à jour mobile.
+
+- **Voyageur → Mes voyages → Voyages terminés** permet de filtrer par agence et de donner une note de 1 à 5 avec un commentaire facultatif de 400 caractères maximum. Le compte qui a réservé peut envoyer un seul avis par course terminée, si au moins un billet de sa réservation active a été contrôlé.
+- **Voyageur → Alertes** affiche jusqu’à dix départs encore publics, publiés ou republiés depuis l’ajout aux favoris. Actualisation chaque minute dans l’espace voyageur ouvert. Le compteur indique les alertes disponibles, y compris celles déjà consultées. Aucune notification système en arrière-plan pour ces départs.
+- **Plus → Identité de l’agence → Satisfaction des voyageurs** affiche la moyenne, le nombre d’avis et les commentaires par pages de dix pour l’administrateur de l’agence et le super administrateur. Les coordonnées et les identifiants des voyageurs sont exclus de la réponse.
+
+- `GET /api/voyageur/nouveautes` renvoie dans `data` les champs id (agence), agence, course (identifiant), depart, arrivee et date (ISO UTC).
+- `GET /api/voyageur/historique?agence=42&page=1` accepte les deux paramètres facultatifs. La liste `agences` permet de construire les filtres. Chaque voyage de `data` contient id (course), agence, course (nom), date et note (null si aucun avis).
+- `POST /api/voyageur/historique/{id}/avis` attend par exemple `{"note":4,"commentaire":"Accueil agréable"}`. Réponses 204 après enregistrement, 403 si le voyage ne remplit pas les critères, 409 en cas de doublon et 422 pour une saisie invalide.
+- `GET /api/agences/{id}/avis?page=1` renvoie moyenne (null sans avis), total, last_page et data (id, note, commentaire, created_at).
+
+## Phase N1 à N3 — Fidélité par agence
+
+Appliquer la migration `2026_12_26_000020_agency_loyalty` avec `php artisan migrate` avant le déploiement.
+
+- **Plus → Fidélité voyageurs** permet au super administrateur et à l’administrateur de l’agence de configurer les crédits. Programme initialement désactivé. Les réglages proposés sont 10 points par voyage et une validité de 12 mois.
+- À la confirmation de l’arrivée, le compte voyageur qui a réservé reçoit un crédit par course si au moins un billet de sa réservation non annulée est payant, intégralement payé et contrôlé. Les réservations de groupe donnent un seul crédit. Aucun rattrapage pour les courses déjà clôturées.
+- **Espace voyageur → Profil → Ma fidélité** présente les soldes par agence et l’historique paginé. La désactivation suspend les crédits futurs. Chaque crédit garde sa date d’expiration initiale et reste dans l’historique après expiration.
+- Le cumul et la consultation des points sont complétés par les règles de la phase N5.
+
+Lire `GET /api/agences/{id}/fidelite`, puis envoyer par exemple `{"actif":true,"points":10,"mois":12,"version":0}` en PUT sur le même chemin. Les points sont compris entre 1 et 1 000 et la durée entre 0 et 60 mois (0 signifie sans expiration). Utiliser la version renvoyée pour la prochaine écriture. En cas de conflit 409, recharger la configuration.
+
+`GET /api/voyageur/fidelite?agence=42&page=1` utilise le jeton voyageur. Les deux paramètres sont facultatifs. La réponse contient cartes (id, nom, solde), agence sélectionnée et data (10 mouvements par page avec id, course, points, credite_le, expire_le et expire). Dates au format ISO UTC.
+
+## N4 — Catalogue des récompenses
+
+Appliquer la migration `2026_12_26_000021_loyalty_rewards` avec `php artisan migrate` avant le déploiement mobile.
+
+Dans **Plus → Fidélité voyageurs → Catalogue des récompenses**, choisir **Ajouter une récompense** ou toucher une offre pour la modifier. Définir un nom, un avantage et un seuil de points. La visibilité est désactivée par défaut. Pour retirer une offre du catalogue voyageur, désactiver sa visibilité et enregistrer.
+
+Dans **Profil → Ma fidélité**, chaque carte affiche les offres visibles de son agence par ordre de points croissant, avec la progression vers chaque seuil. Un programme suspendu masque les récompenses. Atteindre un palier ne débite aucun point et ne change pas le prix du billet.
+
+Le super administrateur et l’administrateur de l’agence peuvent lire et modifier le catalogue. Les trois routes renvoient la liste complète sous `data`, avec id et version pour chaque offre.
+
+- Envoyer en POST par exemple `{"nom":"Escapade","points":50,"type":"pourcentage","valeur":10,"active":false}`. Le nom est limité à 80 caractères et le seuil doit être un entier de 1 à 1 000 000.
+- Les types sont `pourcentage` (entier de 1 à 99), `montant` (entier de 1 à 100 000 000 CDF) et `gratuit` (valeur nulle ou absente).
+- En PUT, transmettre les mêmes champs et la dernière `version` de l’offre. En cas de conflit 409, recharger le catalogue. Une saisie invalide renvoie 422.
+- `GET /api/voyageur/fidelite` inclut `programme_actif` et `recompenses` pour la carte sélectionnée. Chaque offre contient id, nom, type, valeur, points et manquants. Le seuil est atteint lorsque manquants vaut 0.
+
+## N5 — Utiliser des points pour une réservation individuelle
+
+Appliquer `2026_12_26_000022_loyalty_redemptions` via `php artisan migrate` avant la mise à jour du mobile. Ne pas retirer la migration sur une base contenant des utilisations de points sans préserver les débits et les tarifs d’origine.
+
+1. Le voyageur choisit un siège puis une offre de l’agence. Il vérifie la réduction, le nouveau total et son solde avant de confirmer. Une seule offre est autorisée sur un dossier individuel en CDF.
+2. Pour un dossier déjà réservé et encore impayé, le titulaire ouvre **Mes voyages → Utiliser mes points au guichet** et confirme sur son appareil. L’agent actualise ensuite la réservation. Il ne peut pas dépenser les points du voyageur à sa place.
+3. Le guichet encaisse le tarif réduit ou l’acompte calculé sur ce tarif. Pour une remise totale, il émet le billet sans règlement. Le délai de retrait reste applicable.
+4. Les points sont réservés dès la confirmation de l’offre, en commençant par les crédits qui expirent le plus tôt. L’émission du billet rend le débit définitif tant que la réservation reste valide. Une expiration ou une annulation acceptée libère les points encore valides. Un remboursement seul ne libère pas les points.
+
+### Contrat API des réductions
+
+- `GET /api/voyageur/voyages/{id}/sieges` et `GET /api/voyageur/reservations/{id}/recompenses` renvoient les offres utilisables dans `offres`. Chaque offre contient id, version, nom, points, solde et trois montants en centimes de CDF (initial, remise, net). Les réductions fixes sont plafonnées au tarif et les pourcentages arrondis au centime.
+- Pour `POST /api/voyageur/reservations`, conserver le tarif initial en CDF dans `tarif_cdf` et ajouter par exemple `"avantage":{"id":7,"version":1,"net":1000000}`. Réutiliser la même référence en cas de nouvelle tentative identique.
+- Pour une réservation existante, envoyer `{"avantage":{"id":7,"version":1,"net":1000000}}` à `POST /api/voyageur/reservations/{id}/recompenses`. Succès 204. Le serveur recalcule les montants. En cas de 409, actualiser le dossier et les offres avant toute nouvelle confirmation.
+- Les réservations renvoient le montant net en CDF dans `tarif_cdf` et une copie de l’offre dans `avantage`. Le tarif net du dossier est `tarif_unitaire` côté agence. Pour un règlement au guichet, ajouter `total_attendu` en centimes au POST des règlements. Si le tarif a changé, le serveur refuse le règlement avec 409.
+- Le solde de la carte tient compte des débits et réservations de points. Chaque crédit contient `utilises`, le nombre de points réservés ou consommés sur ce crédit.
+
+## N6 — Statistiques de fidélité
+
+Dans **Plus → Fidélité voyageurs**, les onglets **Statistiques**, **Programme** et **Récompenses** séparent le suivi des résultats et les réglages. L’administrateur de l’agence et le super administrateur peuvent consulter le cumul depuis le premier crédit, même si le programme est suspendu. Le bouton d’actualisation recalcule les indicateurs.
+
+- Un membre est un compte ayant reçu des points dans l’agence. Le taux de retour mesure la part des membres crédités sur au moins deux courses distinctes. Il reste indéfini si le programme n’a aucun membre.
+- Les points distribués se répartissent entre disponibles, réservés, consommés et expirés. Une réservation sans billet ne bloque les points que jusqu’à son échéance. L’expiration concerne uniquement le reliquat des crédits.
+- Les remises comprennent les trajets offerts et les réductions sur les billets émis, hors réservations annulées. Chaque billet compte une fois même si plusieurs crédits ont servi à financer sa remise.
+- Les deux classements montrent les dix premiers voyageurs par nombre de voyages crédités et les dix premières versions d’offres par nombre de billets. Les versions sont séparées pour préserver les anciennes conditions.
+
+Aucune nouvelle migration pour N6. Les migrations de fidélité jusqu’à `000022_loyalty_redemptions` doivent être appliquées.
+
+`GET /api/agences/{id}/fidelite/statistiques` renvoie directement un objet JSON privé, sans pagination. Un compte hors périmètre reçoit 403.
+
+| Champ | Signification |
+|---|---|
+| calcule_le | Instant du calcul en UTC |
+| membres, membres_reguliers | Comptes crédités au moins une fois, puis au moins deux fois |
+| taux_retour | Pourcentage arrondi au dixième ou null si aucun membre |
+| points | distribues, disponibles, reserves, consommes, expires |
+| billets, remises_centimes | Nombre de billets avec avantage et total des remises en centimes de CDF |
+| voyageurs | Liste des noms et nombres de voyages (nom, voyages) |
+| recompenses | Liste des offres (id, version, nom, utilisations, remise_centimes) |
+
+Diviser les montants par 100 pour l’affichage en CDF. Les classements sont limités à dix lignes, les totaux portent sur toutes les lignes éligibles.
+
+## N7 — Impact financier de la fidélité
+
+Dans **Finances → Bilan → Analyser la rentabilité**, choisir **CDF**, puis ouvrir **Impact de la fidélité**. Le périmètre suit les droits de l’administrateur et les filtres d’agence et de succursale de départ.
+
+Le rapport sélectionne les courses avec au moins un dossier fidélité, y compris un dossier annulé ou expiré. Les dates portent sur le départ prévu, en heure de Lubumbashi. Pour chaque course, il reprend tous les billets émis et non annulés en CDF, y compris ceux au plein tarif, et toutes les écritures en CDF liées à cette course. Le bilan général utilise les dates des écritures. Ces deux vues peuvent donc porter sur des mouvements différents.
+
+- Le tarif brut correspond au tarif net des billets augmenté des remises. La valeur faciale des trajets offerts est déjà incluse dans les remises.
+- Le résultat comptabilisé correspond aux recettes de l’agence moins les charges affectées à la course. Les remises ne sont jamais déduites une seconde fois. La part de l’agence peut différer du tarif net selon le contrat du chauffeur.
+- Les remboursements portent sur les dossiers fidélité. Le rapport distingue les points restitués à la libération de la réservation et ceux déjà expirés à cette date. Un même point peut être réutilisé puis restitué plusieurs fois.
+- **À vérifier** limite les totaux et la liste aux courses présentant des écarts. Ouvrir une course pour retrouver les numéros de réservation et les motifs. Aucune correction automatique des écritures.
+- Le bilan de course affiche les remises et la valeur des trajets offerts lors du contrôle avant clôture. Les anciens bilans archivés restent inchangés.
+
+Aucune migration supplémentaire pour N7 après la migration de N5.
+
+### Rapport de contrôle
+
+`GET /api/finances/fidelite?devise=CDF&du=2026-12-01&au=2026-12-31&page=1&alertes=0` accepte aussi `Idagence` et `Idsuccursale`. Les dates sont inclusives. Les montants sont des centimes de CDF. Les utilisateurs superAdmin, adminAgence et adminSuccursale restent limités à leur périmètre. Le serveur refuse les autres devises et les filtres hors périmètre.
+
+La réponse contient `bilan` sur l’ensemble filtré, `data` (10 courses par page), `total`, `current_page` et `last_page`. Les totaux et les lignes utilisent les mêmes champs.
+
+| Champs | Signification |
+|---|---|
+| brut, remises, net | Tarifs théoriques, remises, tarifs facturés |
+| offerts, valeur_offerts | Nombre de billets gratuits et valeur faciale totale |
+| encaisse_net | Montant déjà payé sur les billets actifs de la sélection |
+| remboursements | Remboursements sur les dossiers fidélité, annulations incluses |
+| points_restitues, points_perimes | Volumes de points libérés, ventilés selon leur validité à la libération |
+| anomalies | Nombre de réservations à contrôler |
+
+Chaque ligne ajoute id, nom, statut, depart, recettes_agence, charges, resultat et alertes (reservation, motifs). Le contrôle compare la remise au tarif enregistré, le net payé au journal des règlements et le coût en points aux crédits mobilisés. Il recherche aussi les crédits dépassés et les incohérences de titulaire ou d’agence. Avec `alertes=1`, une course retenue conserve tous ses montants.
+
+Le bilan de course peut inclure `devises.CDF.remises` et `devises.CDF.valeur_offerts`, tous deux en centimes.
+
+## N8 — Alertes de fidélité
+
+Appliquer la migration `2026_12_26_000023_loyalty_alerts` avec `php artisan migrate` avant de mettre à jour le mobile.
+
+Dans **Espace voyageur → Alertes → Fidélité**, ouvrir les préférences pour choisir les catégories. Toucher une alerte pour la marquer comme lue ou utiliser l’action de lecture groupée. Le bouton des cartes ouvre directement **Profil → Ma fidélité**.
+
+- Le compte conserve les préférences et la lecture. Les six catégories sont activées au départ. Le compteur de fidélité indique les alertes non lues du flux courant.
+- Le flux est synchronisé chaque minute dans l’espace voyageur actif. Il inclut les gains, utilisations et restitutions des 30 derniers jours, les récompenses accessibles, le prochain palier atteignable en un voyage crédité et les points disponibles expirant dans les sept jours.
+- Seule l’émission du billet confirme l’utilisation des points. Après annulation ou expiration du dossier, seuls les points encore valides au moment de la libération sont signalés comme restitués.
+- Sur une version native compatible, le voyageur peut autoriser un rappel local la veille de l’expiration à 9 h, heure de Lubumbashi. Le rappel est regroupé par date, sans montant ni nom sur l’écran verrouillé. Les dix prochaines dates sont programmées après synchronisation. La déconnexion les supprime.
+- Expo Go et le web conservent le flux dans l’application. Les rappels locaux dépendent de la dernière synchronisation et des autorisations de l’appareil. Les autres événements ne déclenchent pas de push distant.
+
+### Contrat du flux de fidélité
+
+Utiliser un jeton voyageur sur `/api/voyageur/fidelite/alertes`. GET et PATCH renvoient le flux privé actualisé avec `preferences`, `data` et `rappels`. Les rappels sont des instants UTC au format ISO. Le choix d’autoriser leur programmation reste local à l’appareil.
+
+- `data` contient au maximum 30 alertes. Chaque entrée comporte id, type, agence, message, date (ISO UTC ou null pour les états courants) et lu. Les alertes non lues sont prioritaires, puis les expirations. L’identifiant est opaque pour le client.
+- Un PATCH partiel comme `{"preferences":{"proche":false,"gain":true}}` préserve les autres catégories. Les clés admises sont gain, disponible, proche, expiration, utilisation et restitution.
+- Pour signaler une lecture, envoyer en PATCH `{"lus":["gain-15"]}` en reprenant les identifiants reçus, au plus 30 par requête. Les 200 derniers identifiants signalés sont conservés sur le compte. Les deux modifications peuvent être combinées.

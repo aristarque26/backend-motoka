@@ -35,6 +35,24 @@ class ProfitController extends Controller
         ]];
     }
 
+    public function loyalty(Request $r)
+    {
+        $this->access($r);
+        $data=$r->validate(['Idagence'=>'sometimes|integer|min:1','Idsuccursale'=>'sometimes|integer|min:1',
+            'alertes'=>'sometimes|boolean','devise'=>'sometimes|in:CDF','du'=>'sometimes|date_format:Y-m-d',
+            'au'=>'sometimes|date_format:Y-m-d'.($r->filled('du')?'|after_or_equal:du':''),
+            'page'=>'sometimes|integer|min:1']);
+        $scope=[];
+        foreach (['Idagence','Idsuccursale'] as $key) {
+            $fixed=$r->user()->role_enum!=='superAdmin'?$r->user()->$key:null;
+            abort_if($fixed && isset($data[$key]) && $fixed!=$data[$key],403);
+            if ($value=$fixed ?: ($data[$key]??null)) $scope[$key]=$value;
+        }
+        $report=\Illuminate\Support\Facades\DB::transaction(fn()=>\App\Services\LoyaltyFinance::report(
+            $scope,$data['du']??null,$data['au']??null,$r->integer('page',1),$r->boolean('alertes')));
+        return response()->json($report)->header('Cache-Control','private, no-store');
+    }
+
     public function index(Request $r)
     {
         $this->access($r);

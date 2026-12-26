@@ -670,6 +670,7 @@ class CourseControlleur extends Controller
             $course->save();
             if ($status === 'termine') {
                 $this->settle($course, $request);
+                \App\Services\Loyalty::credit($course);
                 if ($course->Idsuccursale_arrivee) {
                     $received = $course->colis()->where('colis.statut_enum', 'en_transit')->update([
                         'Idsuccursale_reception' => $course->Idsuccursale_arrivee,

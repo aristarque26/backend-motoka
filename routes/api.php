@@ -30,17 +30,29 @@ Route::get('/test', function () {
     ]);
 });
 
+Route::get('/annuaire', [\App\Http\Controllers\API\AgencyDirectoryController::class,'index'])->middleware('throttle:60,1');
+Route::get('/annuaire/{id}', [\App\Http\Controllers\API\AgencyDirectoryController::class,'show'])->whereNumber('id')->middleware('throttle:60,1');
 Route::get('/voyages', \App\Http\Controllers\API\PublicTripController::class)->middleware('throttle:60,1');
 Route::prefix('voyageur')->controller(TravellerController::class)->group(function () {
     Route::post('/inscription', 'register')->middleware('throttle:6,10,traveller-register');
     Route::post('/connexion', 'login')->middleware('throttle:10,1,traveller-login');
     Route::middleware(['auth:sanctum','throttle:90,1,traveller-api'])->group(function () {
+        Route::get('/favoris', [\App\Http\Controllers\API\AgencyDirectoryController::class,'favorites']);
+        Route::put('/favoris/{id}', [\App\Http\Controllers\API\AgencyDirectoryController::class,'favorite'])->whereNumber('id');
         Route::get('/profil', 'profile');
         Route::put('/profil', 'update');
         Route::put('/mot-de-passe', 'password')->middleware('throttle:5,10,traveller-password');
         Route::post('/deconnexion', 'logout');
         Route::get('/voyages/{id}/sieges', 'seatMap');
+        Route::get('/fidelite/alertes', [\App\Http\Controllers\API\LoyaltyController::class,'alerts']);
+        Route::patch('/fidelite/alertes', [\App\Http\Controllers\API\LoyaltyController::class,'updateAlerts']);
+        Route::get('/fidelite', [\App\Http\Controllers\API\LoyaltyController::class,'wallet']);
+        Route::get('/nouveautes', [\App\Http\Controllers\API\AgencyDirectoryController::class,'departures']);
+        Route::get('/historique', [\App\Http\Controllers\API\AgencyDirectoryController::class,'history']);
+        Route::post('/historique/{id}/avis', [\App\Http\Controllers\API\AgencyDirectoryController::class,'review'])->whereNumber('id');
         Route::get('/reservations', 'index');
+        Route::get('/reservations/{id}/recompenses','reward')->whereNumber('id');
+        Route::post('/reservations/{id}/recompenses','reward')->whereNumber('id');
         Route::get('/reservations/{id}/billets/{person}', 'ticket')->middleware('throttle:20,1,traveller-pdf');
         Route::post('/reservations', 'store')->middleware('throttle:10,1,traveller-hold');
         Route::delete('/reservations/{id}', 'cancel');
@@ -196,6 +208,13 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::post('/agences/{id}/documents/apercu', [\App\Http\Controllers\API\CommercialDocumentController::class, 'preview'])->whereNumber('id');
     Route::get('/agences/{id}/conditions', [\App\Http\Controllers\API\SalesRulesController::class, 'index'])->whereNumber('id');
     Route::post('/agences/{id}/conditions', [\App\Http\Controllers\API\SalesRulesController::class, 'save'])->whereNumber('id');
+    Route::get('/agences/{id}/fidelite/statistiques', [\App\Http\Controllers\API\LoyaltyController::class,'stats'])->whereNumber('id');
+    Route::get('/agences/{id}/fidelite/recompenses', [\App\Http\Controllers\API\LoyaltyController::class,'rewards'])->whereNumber('id');
+    Route::post('/agences/{id}/fidelite/recompenses', [\App\Http\Controllers\API\LoyaltyController::class,'saveReward'])->whereNumber('id');
+    Route::put('/agences/{id}/fidelite/recompenses/{reward}', [\App\Http\Controllers\API\LoyaltyController::class,'saveReward'])->whereNumber(['id','reward']);
+    Route::get('/agences/{id}/fidelite', [\App\Http\Controllers\API\LoyaltyController::class,'show'])->whereNumber('id');
+    Route::put('/agences/{id}/fidelite', [\App\Http\Controllers\API\LoyaltyController::class,'save'])->whereNumber('id');
+    Route::get('/agences/{id}/avis', [\App\Http\Controllers\API\AgencyDirectoryController::class,'reviews'])->whereNumber('id');
     Route::get('/agences/{id}/identite', [\App\Http\Controllers\API\DocumentController::class, 'identity'])->whereNumber('id');
     Route::post('/agences/{id}/identite', [\App\Http\Controllers\API\DocumentController::class, 'saveIdentity'])->whereNumber('id');
     Route::post('/documents/logo/{id}', [\App\Http\Controllers\API\DocumentController::class, 'logo'])->whereNumber('id');
@@ -217,6 +236,7 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveAccount::class])->
     Route::post('/finances/controle/{id}', [\App\Http\Controllers\API\ControlController::class, 'decide'])->whereNumber('id');
     Route::get('/finances/budgets', [\App\Http\Controllers\API\BudgetController::class, 'index']);
     Route::post('/finances/budgets', [\App\Http\Controllers\API\BudgetController::class, 'save']);
+    Route::get('/finances/fidelite', [\App\Http\Controllers\API\ProfitController::class, 'loyalty']);
     Route::get('/finances/rentabilite', [\App\Http\Controllers\API\ProfitController::class, 'index']);
     Route::get('/finances/rapport', [\App\Http\Controllers\API\TransactionFinanceController::class, 'rapport']);
     foreach ([

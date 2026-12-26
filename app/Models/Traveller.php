@@ -10,7 +10,8 @@ final class Traveller extends Authenticatable
     use HasApiTokens;
 
     protected $fillable = ['nom','email','telephone','password'];
-    protected $hidden = ['password'];
+    protected $hidden = ['password','alertes_fidelite'];
+    protected $casts = ['alertes_fidelite'=>'array'];
 
     public function bookings()
     {

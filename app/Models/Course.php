@@ -8,6 +8,15 @@ class Course extends Model
 {
     use HasFactory;
 
+    protected static function booted(): void
+    {
+        static::saving(function (Course $course) {
+            if ($course->isDirty('publiee')) {
+                $course->publication_le = $course->publiee ? now()->format('Y-m-d H:i:s.u') : null;
+            }
+        });
+    }
+
     protected $table = 'courses';
     protected $primaryKey = 'Idcource';
     public $incrementing = true;

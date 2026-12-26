@@ -25,7 +25,8 @@ class DocumentController extends Controller
             ? strtoupper($agency->couleur_primaire) : '#3B82F6';
         return ['Idagence'=>$id,'nom'=>$agency->nom,'couleur_primaire'=>$color,
             'logo'=>$png ? 'data:image/png;base64,'.base64_encode($png) : null,
-            'version'=>hash('sha256',$id.'|'.$color.'|'.$png)];
+            'presentation_publique'=>$agency->presentation_publique??'','logo_public'=>(bool)$agency->logo_public,
+            'version'=>hash('sha256',$id.'|'.$color.'|'.$png.'|'.$agency->presentation_publique.'|'.(int)$agency->logo_public)];
     }
 
     public function identity(Request $r,int $id)
@@ -43,13 +44,17 @@ class DocumentController extends Controller
         abort_unless($user->role_enum==='superAdmin' ||
             ($user->role_enum==='adminAgence' && $user->Idagence==$id),403);
         $r->validate(['couleur_primaire'=>['required','string','regex:/^#[0-9a-f]{6}$/iD'],
-            'version'=>'required|string|size:64','retirer_logo'=>'sometimes|boolean']);
+            'version'=>'required|string|size:64','retirer_logo'=>'sometimes|boolean',
+            'presentation_publique'=>'sometimes|nullable|string|max:400','logo_public'=>'sometimes|boolean']);
         abort_if($r->boolean('retirer_logo') && $r->hasFile('logo'),422,'Choisissez une seule action pour le logo.');
         return \Illuminate\Support\Facades\DB::transaction(function () use ($r,$id) {
             $agency = Agence::lockForUpdate()->findOrFail($id);
             abort_if($this->identityData($agency)['version'] !== $r->version,409,
                 'Identité modifiée depuis un autre appareil. Rechargez avant de réessayer.');
             $agency->couleur_primaire = strtoupper($r->couleur_primaire);
+            if ($r->has('presentation_publique')) $agency->presentation_publique=$r->input('presentation_publique');
+            if ($r->has('logo_public')) $agency->logo_public=$r->boolean('logo_public');
+            if ($r->boolean('retirer_logo') || ($r->hasFile('logo') && !$r->has('logo_public'))) $agency->logo_public=false;
             $agency->save();
             if ($r->hasFile('logo')) $this->storeLogo($r,$id);
             if ($r->boolean('retirer_logo')) {
@@ -67,7 +72,9 @@ class DocumentController extends Controller
         abort_unless($user->role_enum === 'superAdmin' ||
             ($user->role_enum === 'adminAgence' && $user->Idagence == $id), 403);
         \Illuminate\Support\Facades\DB::transaction(function () use ($r,$id) {
-            Agence::lockForUpdate()->findOrFail($id);
+            $agency = Agence::lockForUpdate()->findOrFail($id);
+            $agency->logo_public=false;
+            $agency->save();
             $this->storeLogo($r,$id);
         });
         return response()->noContent();

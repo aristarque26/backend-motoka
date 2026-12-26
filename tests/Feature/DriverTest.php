@@ -726,6 +726,22 @@ class DriverTest extends TestCase
         $this->getJson('/api/me')->assertForbidden();
         $this->getJson('/api/courses')->assertForbidden();
         $this->putJson("$root/profil",['nom'=>'Marie','telephone'=>'0991234568'])->assertJsonPath('nom','Marie');
+        $favorite = "$root/favoris/".$this->admin->Idagence;
+        $this->putJson($favorite,['favori'=>true])->assertNoContent();
+        $this->putJson($favorite,['favori'=>true])->assertNoContent();
+        $this->getJson("$root/favoris")->assertJsonPath('ids',[$this->admin->Idagence]);
+        $this->getJson("$root/favoris?liste=1")->assertJsonPath('total',1);
+        $this->getJson("$root/nouveautes")->assertJsonCount(0,'data');
+        $this->travel(2)->seconds();
+        $course=\App\Models\Course::findOrFail($id);
+        $course->update(['publiee'=>false]);
+        $course->update(['publiee'=>true]);
+        $this->getJson("$root/nouveautes")->assertJsonPath('data.0.course',$id);
+        $switch($two);
+        $this->getJson("$root/favoris")->assertJsonPath('ids',[]);
+        $switch($one);
+        $this->putJson($favorite,['favori'=>false])->assertNoContent();
+        $this->getJson("$root/favoris")->assertJsonPath('ids',[]);
         $this->getJson("$root/voyages/$id/sieges")->assertOk()->assertJsonPath('capacite',4);
         $base = "$root/reservations";
         $hold = ['voyage'=>$id,'reference'=>'mobile-123','sieges'=>[1,3],'noms'=>['Marie','Alice'],'tarif_cdf'=>12500];
@@ -762,7 +778,7 @@ class DriverTest extends TestCase
         $this->putJson("/api/courses/$id",['statut_enum'=>'annulee'])->assertOk();
     }
 
-    public function test_traveller_booking(): void
+    private function bookingFixture(): array
     {
         $this->putJson('/api/admin/chauffeurs/'.$this->driver->id, $this->permit)->assertOk();
         $trip = ['nomCourse' => 'Trajet', 'AdresseDepart' => 'A', 'AdresseArrive' => 'B',
@@ -791,6 +807,121 @@ class DriverTest extends TestCase
             $this->app['auth']->forgetGuards();
             $this->withToken($token);
         };
+        return [$id,$day,$root,$adminToken,$one,$two,$switch,$db,$trip,$credentials,$data];
+    }
+
+    public function test_traveller_rewards(): void
+    {
+        [$id,$day,$root,$adminToken,$one,$two,$switch,$db]=$this->bookingFixture();
+        $agency=$this->admin->Idagence;
+        $switch($adminToken);
+        $settings="/api/agences/$agency/fidelite";
+        $stats="$settings/statistiques";
+        $this->getJson($stats)->assertOk()->assertJsonPath('membres',0)->assertJsonPath('taux_retour',null)
+            ->assertJsonPath('points.disponibles',0)->assertJsonPath('remises_centimes',0);
+        $this->getJson('/api/agences/'.($agency+1).'/fidelite/statistiques')->assertForbidden();
+        $this->putJson($settings,['actif'=>true,'points'=>10,'mois'=>12,'version'=>0])->assertOk();
+        foreach (['pourcentage'=>20,'montant'=>500,'gratuit'=>null] as $type=>$value) {
+            $this->postJson("$settings/recompenses",['nom'=>$type,'type'=>$type,'valeur'=>$value,
+                'points'=>10,'active'=>true])->assertCreated();
+        }
+        $switch($one);
+        $owner=$this->getJson("$root/profil")->json('id');
+        $db::table('credits_fidelite')->insert(['Idagence'=>$agency,'Idcource'=>$id,'traveller_id'=>$owner,
+            'points'=>15,'credite_le'=>now()]);
+        $base="$root/reservations";
+        $hold=['voyage'=>$id,'reference'=>'reward-001','sieges'=>[1],'noms'=>['Marie'],'tarif_cdf'=>12500];
+        $offers=$this->getJson("$root/voyages/$id/sieges")->assertOk()->json('offres');
+        $this->assertEquals([1000000,1200000,0],array_column($offers,'net'));
+        $pick=fn($i)=>array_intersect_key($offers[$i],array_flip(['id','version','net']));
+        $this->postJson($base,['avantage'=>['net'=>1]+$pick(0)]+$hold)->assertConflict();
+        $this->postJson($base,['avantage'=>$pick(0),'sieges'=>[1,2],'noms'=>['A','B']]+$hold)->assertConflict();
+        $reservation=['avantage'=>$pick(0)]+$hold;
+        $first=$this->postJson($base,$reservation)->assertCreated()->json('id');
+        $this->postJson($base,$reservation)->assertOk();
+        $this->getJson("$root/fidelite")->assertJsonPath('cartes.0.solde',5);
+        $this->deleteJson("$base/$first")->assertNoContent();
+        $this->getJson("$root/fidelite")->assertJsonPath('cartes.0.solde',15);
+        $expired=$this->postJson($base,['reference'=>'expired-001']+$reservation)->assertCreated()->json('id');
+        $db::table('passagers')->where('Idpassager',$expired)->update(['echeance_le'=>now()->subMinute()]);
+        $this->getJson("$root/fidelite")->assertJsonPath('cartes.0.solde',15);
+        $paid=$this->postJson($base,['reference'=>'reward-paid','avantage'=>$pick(1)]+$hold)->assertCreated()->json('id');
+        $switch($adminToken);
+        $cash=['guichet'=>true,'nature'=>'paiement','mode'=>'especes','centimes'=>1200000,'reference'=>'paid-reward'];
+        $payment="/api/passagers/$paid/reglements";
+        $this->postJson($payment,['total_attendu'=>1250000]+$cash)->assertConflict();
+        $this->postJson($payment,['total_attendu'=>1200000]+$cash)->assertCreated();
+        $finance='/api/finances/fidelite?devise=CDF';
+        $this->getJson($finance)->assertOk()->assertJsonPath('bilan.brut',1250000)
+            ->assertJsonPath('bilan.remises',50000)->assertJsonPath('bilan.net',1200000)
+            ->assertJsonPath('bilan.encaisse_net',1200000)->assertJsonPath('bilan.anomalies',0)
+            ->assertJsonPath('data.0.resultat',0);
+        $this->getJson($finance.'&Idagence='.($agency+1))->assertForbidden();
+        $this->getJson($finance.'&alertes=1')->assertJsonPath('total',0);
+        $this->getJson($finance.'&au=2001-01-01')->assertJsonPath('total',0);
+        $this->getJson($finance.'&du='.$day->toDateString().'&au='.$day->toDateString())->assertJsonPath('total',1);
+        $this->postJson($payment,['nature'=>'remboursement','guichet'=>false,'motif'=>'Annulation','reference'=>'refund-reward']+$cash)->assertCreated();
+        $this->deleteJson("/api/passagers/$paid")->assertSuccessful();
+        $switch($one);
+        $this->getJson("$root/fidelite")->assertJsonPath('cartes.0.solde',15);
+        $pending=$this->postJson($base,['reference'=>'reward-002']+$hold)->assertCreated()->json('id');
+        $path="$base/$pending/recompenses";
+        $switch($two);
+        $this->postJson($path,['avantage'=>$pick(2)])->assertNotFound();
+        $switch($one);
+        $this->getJson($path)->assertJsonCount(3,'offres');
+        $this->postJson($path,['avantage'=>$pick(2)])->assertNoContent();
+        $this->postJson($path,['avantage'=>$pick(2)])->assertNoContent();
+        $this->getJson("$root/fidelite")->assertJsonPath('cartes.0.solde',5);
+        $switch($adminToken);
+        $this->getJson($stats)->assertOk()->assertJsonPath('points.reserves',10)
+            ->assertJsonPath('points.disponibles',5)->assertJsonPath('billets',0);
+        $this->postJson("/api/passagers/$pending/billet")->assertSuccessful();
+        $this->getJson($finance)->assertOk()->assertJsonPath('bilan.brut',1250000)
+            ->assertJsonPath('bilan.net',0)->assertJsonPath('bilan.valeur_offerts',1250000)
+            ->assertJsonPath('bilan.remboursements',1200000)->assertJsonPath('bilan.points_restitues',30)
+            ->assertJsonPath('bilan.anomalies',0);
+        $db::table('utilisations_fidelite')->where('Idpassager',$pending)->update(['points'=>9]);
+        $this->getJson($finance.'&alertes=1')->assertJsonPath('bilan.anomalies',1)->assertJsonPath('data.0.alertes.0.reservation',$pending);
+        $db::table('utilisations_fidelite')->where('Idpassager',$pending)->update(['points'=>10]);
+        $this->getJson($stats)->assertOk()->assertJsonPath('points.reserves',0)
+            ->assertJsonPath('points.consommes',10)->assertJsonPath('points.distribues',15)
+            ->assertJsonPath('billets',1)->assertJsonPath('remises_centimes',1250000)
+            ->assertJsonPath('recompenses.0.nom','gratuit')->assertJsonPath('voyageurs.0.voyages',1)
+            ->assertJsonMissingPath('voyageurs.0.email')->assertJsonPath('taux_retour',0);
+        $db::table('credits_fidelite')->where('traveller_id',$owner)->update(['points'=>9]);
+        $this->getJson($finance.'&alertes=1')->assertJsonPath('data.0.alertes.0.motifs.0','Crédit dépassé');
+        $db::table('credits_fidelite')->where('traveller_id',$owner)->update(['points'=>15,'expire_le'=>now()->subDay()]);
+        $this->getJson($finance)->assertJsonPath('bilan.points_perimes',30)->assertJsonPath('bilan.points_restitues',0);
+        $this->getJson($stats)->assertJsonPath('points.expires',5)->assertJsonPath('points.disponibles',0);
+        $db::table('credits_fidelite')->where('traveller_id',$owner)->update(['expire_le'=>null]);
+        $switch($one);
+        $this->getJson($base)->assertJsonPath('data.0.etat','confirmee')->assertJsonPath('data.0.avantage.net',0);
+        $feed=$this->getJson("$root/fidelite/alertes")->assertOk()->json('data');
+        $this->assertCount(3,array_filter($feed,fn($n)=>$n['type']==='restitution'));
+        $this->assertCount(1,array_filter($feed,fn($n)=>$n['type']==='utilisation'));
+        $this->postJson($base,['reference'=>'reward-003','sieges'=>[2],'avantage'=>$pick(1)]+$hold)->assertConflict();
+        $this->getJson($stats)->assertForbidden();
+        $this->getJson($finance)->assertForbidden();
+        $this->getJson("$root/fidelite/alertes")->assertJsonCount(0,'rappels');
+        $this->assertDatabaseCount('reglements_billets',2);
+        $switch($two);
+        $second=$this->getJson("$root/profil")->json('id');
+        $extra=\App\Models\Course::findOrFail($id)->replicate();
+        $extra->save();
+        foreach ([[$owner,$extra->getKey()],[$second,$id]] as [$traveller,$course]) {
+            $db::table('credits_fidelite')->insert(['Idagence'=>$agency,'Idcource'=>$course,
+                'traveller_id'=>$traveller,'points'=>10,'credite_le'=>now()]);
+        }
+        $switch($adminToken);
+        $this->getJson($stats)->assertJsonPath('membres',2)->assertJsonPath('membres_reguliers',1)
+            ->assertJsonPath('taux_retour',50)->assertJsonPath('voyageurs.0.voyages',2)
+            ->assertJsonPath('points.disponibles',25);
+    }
+
+    public function test_traveller_booking(): void
+    {
+        [$id,$day,$root,$adminToken,$one,$two,$switch,$db,$trip,$credentials,$data]=$this->bookingFixture();
         $switch($one);
         $this->getJson('/api/me')->assertForbidden();
         $this->getJson('/api/courses')->assertForbidden();
@@ -851,6 +982,81 @@ class DriverTest extends TestCase
         $this->getJson("$root/voyages/$id/sieges")->assertJsonPath('occupes',[1,3]);
         $switch($one);
         $this->getJson($base)->assertJsonPath('data.0.etat','confirmee');
+        $loyalty='/api/agences/'.$this->admin->Idagence.'/fidelite';
+        $wallet="$root/fidelite";
+        $this->getJson($wallet)->assertJsonPath('cartes',[]);
+        $this->getJson($loyalty)->assertForbidden();
+        $switch($adminToken);
+        $this->getJson($loyalty)->assertJsonPath('actif',false);
+        $plan=['actif'=>true,'points'=>15,'mois'=>1,'version'=>0];
+        $this->putJson($loyalty,['points'=>0]+$plan)->assertUnprocessable();
+        $this->putJson($loyalty,$plan)->assertJsonPath('version',1);
+        $this->putJson($loyalty,$plan)->assertConflict();
+        $catalog="$loyalty/recompenses";
+        $offer=['nom'=>'Petit trajet','type'=>'pourcentage','valeur'=>15,'points'=>10,'active'=>true];
+        $this->postJson($catalog,['valeur'=>100]+$offer)->assertUnprocessable();
+        $this->postJson($catalog,['points'=>0]+$offer)->assertUnprocessable();
+        $reward=$this->postJson($catalog,$offer)->assertCreated()->json('data.0.id');
+        $this->putJson("$catalog/$reward",['version'=>1,'points'=>20]+$offer)->assertOk();
+        $this->putJson("$catalog/$reward",['version'=>1]+$offer)->assertConflict();
+        $this->postJson($catalog,['nom'=>'Beni','type'=>'montant','valeur'=>2000]+$offer)->assertCreated();
+        $this->postJson($catalog,['type'=>'gratuit']+$offer)->assertUnprocessable();
+        $this->postJson($catalog,['nom'=>'Trajet offert','type'=>'gratuit','active'=>false,'points'=>100])->assertCreated();
+        $this->getJson($catalog)->assertJsonCount(3,'data');
+        $this->getJson('/api/agences/'.($this->admin->Idagence+1).'/fidelite/recompenses')->assertForbidden();
+        $switch($one);
+        $endpoint="$root/historique/$id/avis";
+        $this->postJson($endpoint,['note'=>5])->assertForbidden();
+        $db::table('courses')->where('Idcource',$id)->update(['statut_enum'=>'termine']);
+        $this->postJson($endpoint,['note'=>5])->assertForbidden();
+        $closed=\App\Models\Course::findOrFail($id);
+        \App\Services\Loyalty::credit($closed);
+        $this->getJson($wallet)->assertJsonPath('cartes',[]);
+        $db::table('voyageurs')->where('Idpassager',$booking)->update(['embarque_le'=>now()]);
+        \App\Services\Loyalty::credit($closed);
+        \App\Services\Loyalty::credit($closed);
+        $this->getJson($wallet)->assertJsonPath('cartes.0.solde',15)->assertJsonPath('total',1);
+        $alerts="$wallet/alertes";
+        $feed=$this->getJson($alerts)->assertOk()->assertJsonCount(1,'rappels')->json('data');
+        $this->assertEqualsCanonicalizing(['gain','disponible','proche'],array_column($feed,'type'));
+        $this->patchJson($alerts,['lus'=>array_column($feed,'id')])->assertOk()->assertJsonPath('data.0.lu',true);
+        $this->patchJson($alerts,['preferences'=>['autre'=>false]])->assertUnprocessable();
+        $this->patchJson($alerts,['preferences'=>['gain'=>false,'expiration'=>false]])->assertOk()
+            ->assertJsonCount(0,'rappels')->assertJsonCount(2,'data');
+        $this->getJson($alerts)->assertJsonPath('preferences.gain',false);
+        $this->patchJson($alerts,['preferences'=>['expiration'=>true]])->assertOk();
+        $clock=now();
+        $this->travel(26)->days(function() use ($alerts) {
+            $reminder=$this->getJson($alerts)->assertOk()->assertJsonPath('data.0.type','expiration')
+                ->assertJsonCount(1,'rappels')->json('rappels.0');
+            $this->assertSame('09:00',\Illuminate\Support\Carbon::parse($reminder)->setTimezone('Africa/Lubumbashi')->format('H:i'));
+        });
+        $this->travelTo($clock);
+        $switch($two);
+        $this->getJson($alerts)->assertJsonPath('preferences.gain',true)->assertJsonCount(0,'data');
+        $switch($one);
+        $this->getJson($catalog)->assertForbidden();
+        $this->getJson($wallet)->assertJsonCount(2,'recompenses')->assertJsonPath('recompenses.0.manquants',0)
+            ->assertJsonPath('recompenses.1.manquants',5);
+        $switch($adminToken);
+        $this->putJson($loyalty,['version'=>1,'actif'=>false]+$plan)->assertOk();
+        $switch($one);
+        $this->getJson($wallet)->assertJsonCount(0,'recompenses')->assertJsonPath('cartes.0.solde',15);
+        $this->travel(32)->days(function() use ($wallet) {
+            $this->getJson($wallet)->assertJsonPath('cartes.0.solde',0)->assertJsonPath('data.0.expire',true);
+        });
+        $this->getJson("$root/historique")->assertJsonPath('total',1);
+        $this->postJson($endpoint,['note'=>6])->assertUnprocessable();
+        $this->postJson($endpoint,['note'=>4,'commentaire'=>'Très bien'])->assertNoContent();
+        $this->postJson($endpoint,['note'=>5])->assertConflict();
+        $switch($two);
+        $this->getJson($wallet)->assertJsonPath('cartes',[]);
+        $this->getJson("$root/historique")->assertJsonPath('total',0);
+        $this->postJson($endpoint,['note'=>3])->assertForbidden();
+        $switch($adminToken);
+        $this->getJson('/api/agences/'.$this->admin->Idagence.'/avis')->assertJsonPath('moyenne',4)
+            ->assertJsonMissingPath('data.0.traveller_id');
+        $switch($one);
         $this->postJson("$root/deconnexion")->assertNoContent();
         $switch($one);
         $this->getJson("$root/profil")->assertUnauthorized();
@@ -904,11 +1110,31 @@ class DriverTest extends TestCase
         $this->postJson('/api/passagers',['nomPassager'=>'Secret','Idcource'=>$id,'nombre_sieges'=>1,
             'tarif_unitaire'=>1000,'duree_minutes'=>15])->assertCreated();
         $this->putJson('/api/vehicules/'.$trip['Idvehicule'].'/plan-sieges',['disposition'=>'2+2','bloques'=>[4]])->assertOk();
+        \Illuminate\Support\Facades\Storage::fake('local');
+        $agency = $this->admin->Idagence;
+        $identity = "/api/agences/$agency/identite";
+        $version = $this->getJson($identity)->json('data.version');
+        $version = $this->post($identity,['couleur_primaire'=>'#047857',
+            'logo'=>\Illuminate\Http\UploadedFile::fake()->image('logo.png',80,70),
+            'presentation_publique'=>'Ligne de Beni','version'=>$version])->assertOk()->json('data.version');
+        $this->getJson("/api/annuaire/$agency")->assertJsonPath('data.logo',null);
+        $this->postJson($identity,['couleur_primaire'=>'#047857','logo_public'=>true,'version'=>$version])->assertOk();
         $this->app['auth']->forgetGuards();
+        $this->assertStringStartsWith('data:image/png;base64,',$this->getJson("/api/annuaire/$agency")->json('data.logo'));
+        $this->getJson('/api/annuaire?q=beni')->assertOk()->assertJsonPath('total',1)
+            ->assertJsonPath('data.0.id',$agency)->assertJsonMissingPath('data.0.email');
+        $this->getJson('/api/annuaire?q=Inconnue')->assertJsonPath('total',0);
+        $this->getJson("/api/annuaire/$agency")->assertOk()->assertJsonPath('data.trajets.0.depart','Beni')
+            ->assertJsonPath('data.trajets.0.arrivee','Goma')->assertJsonPath('data.presentation','Ligne de Beni')->assertJsonPath('data.couleur','#047857')
+            ->assertJsonMissingPath('data.telephone')->assertJsonMissingPath('data.passagers');
+        $this->getJson("/api/voyages?agence=$agency")->assertJsonPath('total',1);
+        $this->getJson("/api/voyages?agence=999999")->assertJsonPath('total',0);
         $row = $this->getJson($url)->assertOk()->assertJsonPath('total',1)->assertJsonPath('data.0.places_libres',2)
             ->assertJsonPath('data.0.depart','Beni')->assertJsonPath('data.0.arrivee','Goma')->json('data.0');
         $db::table('agences')->where('Idagence',$this->admin->Idagence)->update(['statut_enum'=>'suspendu']);
         $this->getJson($url)->assertJsonPath('total',0);
+        $this->getJson("/api/annuaire/$agency")->assertNotFound();
+        $this->getJson('/api/annuaire')->assertJsonPath('total',0);
         $db::table('agences')->where('Idagence',$this->admin->Idagence)->update(['statut_enum'=>'actif']);
         $this->assertEquals(12500,$row['tarif_cdf']);
         $this->assertEqualsCanonicalizing(['id','agence','depart','arrivee','depart_le','arrivee_le','tarif_cdf','places_libres','limite_guichet'],array_keys($row));

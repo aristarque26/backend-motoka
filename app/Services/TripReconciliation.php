@@ -39,6 +39,11 @@ final class TripReconciliation
             $paid = $this->cents($ticket->tarif_paye);
             $totals[$currency]['sieges'] += $ticket->nombre_sieges;
             $totals[$currency]['billets'] += $price;
+            if (!empty($ticket->avantage)) {
+                $remise=(int)($ticket->avantage['remise']??0);
+                $totals[$currency]['remises']=($totals[$currency]['remises']??0)+$remise;
+                if (!$price) $totals[$currency]['valeur_offerts']=($totals[$currency]['valeur_offerts']??0)+$remise;
+            }
             $totals[$currency]['paye_billets'] += $paid;
             $totals[$currency]['du_billets'] += max(0,$price-$paid);
         }

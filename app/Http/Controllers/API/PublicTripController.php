@@ -30,10 +30,12 @@ final class PublicTripController
     public function __invoke(Request $request)
     {
         $request->validate([
+            'agence'=>'sometimes|integer|min:1',
             'depart'=>'nullable|string|max:80', 'arrivee'=>'nullable|string|max:80',
             'date'=>'nullable|date_format:Y-m-d', 'tri'=>'in:heure,prix', 'page'=>'integer|min:1|max:10000',
         ]);
         $trips = self::published();
+        if ($request->filled('agence')) $trips->where('courses.Idagence',$request->integer('agence'));
         foreach (['depart'=>'d.ville','arrivee'=>'f.ville'] as $key=>$column) {
             if ($request->filled($key)) {
                 $term = strtr(trim($request->input($key)), ['!'=>'!!','%'=>'!%','_'=>'!_']);

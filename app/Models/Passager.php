@@ -28,6 +28,7 @@ class Passager extends Model
     ];
 
     protected $casts = [
+        'avantage'=>'array',
         'conditions_vente'=>'array',
         'sieges' => 'array', 'embarque_le' => 'datetime',
         'tarif_unitaire' => 'decimal:2',
@@ -44,7 +45,7 @@ class Passager extends Model
         return self::query()->when($courseId !== null, fn ($q) => $q->where('Idcource', $courseId))
             ->where('echeance_le', '<=', $now)->whereNull('annule_le')->whereNull('billet')
             ->whereNotNull('tarif_unitaire')->where('tarif_paye', 0)
-            ->update(['annule_le'=>$now, 'expire_le'=>$now, 'echeance_le'=>null]);
+            ->update(['annule_le'=>$now, 'expire_le'=>\Illuminate\Support\Facades\DB::raw('echeance_le'), 'echeance_le'=>null]);
     }
 
     public function voyageurs()

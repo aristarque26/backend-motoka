@@ -87,6 +87,8 @@ class PassagerController extends Controller
             'voyageur_id' => 'nullable|integer|min:1',
             'motif' => 'required_if:nature,remboursement|nullable|string|max:255',
         ]);
+        $request->validate(['paye_avant'=>'sometimes|integer|min:0','dernier_recu'=>'sometimes|integer|min:0',
+            'total_attendu'=>'sometimes|integer|min:0']);
         $refund = $in['nature'] === 'remboursement';
         abort_if($refund && $request->user()->role_enum === 'dispatcher', 403);
         return DB::transaction(function () use ($request, $booking, $id, $in, $refund) {
@@ -105,6 +107,7 @@ class PassagerController extends Controller
                 abort_if((clone $prior)->fill($fields)->isDirty(), 409, 'Référence déjà utilisée.');
                 return ['data' => $prior];
             }
+            \App\Services\PaymentLedger::ticket($request,$row);
             if ($operatorCancellation) {
                 abort_unless($course->statut_enum==='en_attente' && !$course->depart_signale_le &&
                     !$course->depart_confirme_le && !$row->voyageurs()->whereNotNull('embarque_le')->exists(),

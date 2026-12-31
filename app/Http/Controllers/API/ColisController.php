@@ -251,6 +251,7 @@ class ColisController extends Controller
             'centimes'=>'required|integer|min:1|max:999999999999999',
             'devise'=>'required|in:CDF,USD',
             'paye_avant'=>'required|integer|min:0',
+            'dernier_recu'=>'sometimes|integer|min:0',
             'motif'=>'required_if:nature,remboursement|nullable|string|max:255',
         ]);
         return DB::transaction(function () use ($request,$id,$in) {
@@ -274,6 +275,7 @@ class ColisController extends Controller
                 abort_if($parcel->recu_le && !$parcel->Idsuccursale_reception,409,'Guichet de réception absent.');
                 abort_if($parcel->payeur === 'destinataire' && !$parcel->recu_le,409,'Attendez la réception à destination.');
             }
+            \App\Services\PaymentLedger::parcel($request,$parcel);
             return ['data'=>$this->record($parcel,$actor,$branch,$in)];
         });
     }

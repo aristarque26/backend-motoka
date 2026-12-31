@@ -364,3 +364,50 @@ Dans **Espace voyageur → Alertes → Fidélité**, ouvrir les préférences po
 - Seule l’émission du billet confirme l’utilisation des points. Après annulation ou expiration du dossier, seuls les points encore valides au moment de la libération sont signalés comme restitués.
 - Sur une version native compatible, le voyageur peut autoriser un rappel local la veille de l’expiration à 9 h, heure de Lubumbashi. Le rappel est regroupé par date, sans montant ni nom sur l’écran verrouillé. Les dix prochaines dates sont programmées après synchronisation. La déconnexion les supprime.
 - Expo Go et le web conservent le flux dans l’application. Les rappels locaux dépendent de la dernière synchronisation et des autorisations de l’appareil. Les autres événements ne déclenchent pas de push distant.
+
+## O2 — Contrôle des règlements et rapprochement de caisse
+
+Le mobile communique au serveur le montant net déjà payé et le numéro du dernier reçu lors des paiements et remboursements de billets et colis. Un changement depuis l’ouverture du dossier entraîne un refus et une actualisation. Après une réponse incertaine, vérifier le reçu associé à la référence avant de saisir une autre opération.
+
+Le serveur vérifie la concordance entre les reçus et les montants enregistrés. Pour un billet, il vérifie également les affectations par siège. Pour un colis, la reprise d’un ancien paiement est incluse dans le solde sans créer un nouvel encaissement. En cas d’écart persistant, rapprocher les justificatifs et les reçus. Aucune correction automatique des écritures historiques.
+
+La caisse suit les mouvements selon leur date et leur mode de paiement. Le bilan de clôture de la course conserve les montants connus lors de la confirmation. Un paiement ultérieur actualise le bilan courant. La part agence ventilée à la clôture ne constitue pas un deuxième mouvement de caisse. Les commissions déjà comprises dans le salaire ne sont pas à ressaisir comme dépense.
+
+Aucune migration supplémentaire pour O2.
+
+### O9 — Préparation à la production
+
+Consulter le [rapport O9](AUDIT-O9.md) pour les dépendances, la configuration SMTP, les notifications Firebase et Expo, la carte Android, les sauvegardes et les vérifications de recette.
+
+### P2 — Courrier et codes de vérification
+
+Le développement courant utilise `MAIL_MAILER=log`. Les codes se trouvent dans les journaux Laravel locaux. Ce mode est limité aux données de test. Pour vérifier le protocole SMTP sans compte fournisseur, exécuter depuis le backend.
+
+```powershell
+node --test tests/smtp.integration.cjs
+php artisan test --filter=CodeMailTest
+```
+
+Le premier test lance un récepteur SMTP temporaire sur 127.0.0.1, alloue un port libre et démarre Laravel avec SQLite en mémoire. Il vérifie les trois messages destinés au créateur d’agence, au professionnel et au voyageur, ainsi que l’absence de message pour un voyageur inconnu. Les codes restent dans la mémoire du test. Le récepteur ne vérifie ni l’authentification du fournisseur, ni le chiffrement, ni la livraison en boîte réelle.
+
+#### Lorsque le fournisseur sera choisi
+
+Dans l’environnement du backend uniquement, renseigner les variables suivantes. Conserver les secrets hors du dépôt et du mobile.
+
+| Variable | Valeur attendue |
+| --- | --- |
+| MAIL_MAILER | smtp |
+| MAIL_HOST | Nom du serveur du fournisseur |
+| MAIL_SCHEME et MAIL_PORT | Selon le fournisseur, généralement smtp et 587 pour STARTTLS ou smtps et 465 pour TLS implicite |
+| MAIL_REQUIRE_TLS | true. Le test sur la boucle locale désactive cette option dans son processus isolé. |
+| MAIL_TIMEOUT | 15 secondes par défaut |
+| MAIL_USERNAME et MAIL_PASSWORD | Identifiants du relais si authentification requise |
+| MAIL_FROM_ADDRESS et MAIL_FROM_NAME | Expéditeur validé et nom Motoka |
+
+Laisser MAIL_URL absente ou vide pour les paramètres séparés. Le contrôle ci-dessous ne valide pas une configuration par URL. Après modification, exécuter `php artisan config:clear` en local ou reconstruire le cache de configuration au déploiement.
+
+- `php artisan motoka:mail-check` vérifie la cohérence des paramètres sans connexion et sans afficher les secrets. Il échoue volontairement tant que le transport reste en mode log.
+- Pour une recette autorisée, ajouter `--to=adresse_de_test` avec une adresse réelle contrôlée par l’équipe. Cette option envoie un message sans code. Vérifier ensuite la boîte et les indésirables.
+- Tester séparément les trois parcours, la durée de dix minutes et le refus de réutilisation. Vérifier que le cache des codes est partagé entre les instances.
+
+En production, les deux routes de demande de code refusent les transports log et array, y compris dans une chaîne de secours. Un échec de création d’agence libère immédiatement la nouvelle demande de code. En récupération, le délai de 60 secondes est conservé pour éviter de distinguer les comptes.

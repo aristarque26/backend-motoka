@@ -248,6 +248,12 @@ class DriverTest extends TestCase
         $payments = "$uri/reglements";
         $movement = ['reference'=>'test-refund','mode'=>'especes','devise'=>'CDF','centimes'=>5000,'nature'=>'remboursement',
             'motif'=>'Correction du dépôt','paye_avant'=>20000];
+        $latest=$this->getJson($payments)->assertOk()->json('data.0.id');
+        $this->postJson($payments,['dernier_recu'=>0]+$movement)->assertConflict();
+        \Illuminate\Support\Facades\DB::table('colis')->where('Idcolis',$id)->decrement('paye_centimes');
+        $this->postJson($payments,['paye_avant'=>19999]+$movement)->assertConflict();
+        \Illuminate\Support\Facades\DB::table('colis')->where('Idcolis',$id)->increment('paye_centimes');
+        $movement['dernier_recu']=$latest;
         $this->postJson($payments,$movement)->assertOk()->assertJsonPath('data.solde_centimes',35000);
         $this->postJson($payments,$movement)->assertOk();
         $this->postJson($payments,['centimes'=>1000]+$movement)->assertConflict();
@@ -344,6 +350,20 @@ class DriverTest extends TestCase
             ->assertJsonPath('data.bilan_cloture.motif','Forfait négocié');
         $track()->assertJsonPath('etat','recupere');
         $this->postJson($payments,['reference'=>'after','paye_avant'=>50000]+$movement)->assertConflict();
+        $this->actingAs($this->admin,'sanctum');
+        $this->getJson($cash)->assertOk()->assertJsonPath('data.total.colis',56000)
+            ->assertJsonPath('data.total.colis_rembourses',5000)->assertJsonPath('data.total.autres',0)
+            ->assertJsonPath('data.total.theorique',16000);
+        $post=['nature'=>'paiement','mode'=>'especes','centimes'=>100000,'reference'=>'late-ticket',
+            'paye_avant'=>0,'dernier_recu'=>0];
+        $this->postJson("/api/passagers/$passenger/reglements",$post)->assertCreated();
+        $this->postJson("/api/passagers/$passenger/reglements",$post)->assertOk();
+        $this->getJson($cash)->assertJsonPath('data.total.billets',100000)
+            ->assertJsonPath('data.total.theorique',116000)->assertJsonPath('data.total.autres',0);
+        $this->getJson($url)->assertJsonPath('data.bilan_actuel.devises.CDF.paye',151000)
+            ->assertJsonPath('data.bilan_cloture.devises.CDF.paye',16000);
+        $this->getJson('/api/finances/rapport')->assertJsonPath('data.CDF.recettes',3000);
+        $this->getJson('/api/finances/rentabilite?devise=CDF')->assertJsonPath('data.total.recettes',300000);
         $this->assertDatabaseCount('transactions_finances', 1);
     }
 
@@ -366,6 +386,13 @@ class DriverTest extends TestCase
         $course = $this->postJson('/api/courses', $trip + ['Idsuccursale_arrivee'=>$to->Idsuccursale])
             ->assertCreated()->assertJsonPath('data.Idsuccursale', $from->Idsuccursale)->json('data.Idcource');
         $url = "/api/courses/$course";
+        $this->getJson($url)->assertOk()->assertJsonPath('data.passagers',[]);
+        $this->getJson('/api/courses')->assertJsonPath('data.data.0.passagers',[]);
+        $this->actingAs($to,'sanctum');
+        $this->getJson($url)->assertOk()->assertJsonMissingPath('data.passagers')
+            ->assertJsonPath('data.bilan_actuel.course',$course);
+        $this->getJson('/api/courses')->assertJsonPath('data.total',1)->assertJsonMissingPath('data.data.0.passagers');
+        $this->getJson('/api/courses?compact=1&reservation=1')->assertJsonPath('data.total',0);
         $other = User::factory()->create(['role_enum'=>'chauffeur', 'Idagence'=>$this->admin->Idagence, 'est_actif'=>true]);
         $this->actingAs($other, 'sanctum');
         $this->getJson('/api/courses')->assertJsonPath('data.total', 0);
@@ -482,6 +509,9 @@ class DriverTest extends TestCase
         $this->postJson($pay, $payment)->assertOk();
         $this->postJson($pay, $payment)->assertConflict();
         $this->assertDatabaseHas('depenses', ['IdSalaireChauffeur'=>$salary,'Montant'=>1230,'devise'=>'CDF']);
+        $this->getJson('/api/finances/rapport')->assertJsonPath('data.CDF.recettes',2000)
+            ->assertJsonPath('data.CDF.depenses',1230)->assertJsonPath('data.CDF.solde',770);
+        $this->getJson('/api/finances/rentabilite?devise=CDF')->assertJsonPath('data.total.resultat',77000);
         $this->actingAs($this->driver, 'sanctum');
         $this->getJson('/api/chauffeur/salaires')->assertJsonCount(1,'data');
     }
@@ -588,7 +618,19 @@ class DriverTest extends TestCase
         $pay = ['reference'=>'a', 'centimes'=>150025, 'mode'=>'m_pesa', 'nature'=>'paiement'];
         $this->postJson($path, $pay)->assertConflict();
         $people = $this->postJson("$base/$id/billet")->assertOk()->json('data.voyageurs');
-        $this->postJson($path, $pay)->assertCreated()->assertJsonPath('data.repartition.1.centimes', 50025);
+        $snapshot=['paye_avant'=>0,'dernier_recu'=>0];
+        $first=$this->postJson($path,$snapshot+$pay)->assertCreated()
+            ->assertJsonPath('data.repartition.1.centimes',50025)->json('data.id');
+        $this->postJson($path,$snapshot+$pay)->assertOk()->assertJsonPath('data.id',$first);
+        $other=['reference'=>'second-agent','centimes'=>1000]+$pay;
+        $this->postJson($path,$snapshot+$other)->assertConflict();
+        $this->postJson($path,['paye_avant'=>150025,'dernier_recu'=>0]+$other)->assertConflict();
+        $this->postJson($path,['paye_avant'=>0,'dernier_recu'=>$first]+$other)->assertConflict();
+        $this->assertDatabaseCount('reglements_billets',1);
+        $seat=\App\Models\Voyageur::findOrFail($people[0]['id']);
+        \Illuminate\Support\Facades\DB::table('voyageurs')->where('id',$seat->id)->decrement('paye_centimes');
+        $this->postJson($path,$other)->assertConflict();
+        \Illuminate\Support\Facades\DB::table('voyageurs')->where('id',$seat->id)->increment('paye_centimes');
         $this->getJson('/api/finances/echeances?filtre=billet&devise=CDF&jour='.now('Africa/Lubumbashi')->toDateString())
             ->assertOk()->assertJsonPath('data.a_recevoir',149975)->assertJsonPath('data.lignes.data.0.montant',300000);
         $receipt = $this->postJson($path, $pay)->assertOk()->json('data.id');
@@ -605,6 +647,8 @@ class DriverTest extends TestCase
         $refund = ['reference'=>'d','nature'=>'remboursement','motif'=>'Erreur'] + $one;
         $this->postJson($path, ['centimes'=>10001] + $refund)->assertConflict();
         $this->postJson($path, $refund)->assertCreated();
+        // Same monetary balance, but a payment and a refund occurred since the first receipt.
+        $this->postJson($path,['dernier_recu'=>$first,'paye_avant'=>150025]+$other)->assertConflict();
         $this->postJson($path, ['reference'=>'e','nature'=>'remboursement','motif'=>'Annulation'] + $pay)->assertCreated();
         $this->getJson($path)->assertJsonCount(4, 'data');
         $params = ['jour'=>now('Africa/Lubumbashi')->toDateString(), 'devise'=>'CDF', 'Idsuccursale'=>$this->stops['Idsuccursale']];
@@ -778,6 +822,58 @@ class DriverTest extends TestCase
         $this->putJson("/api/courses/$id",['statut_enum'=>'annulee'])->assertOk();
     }
 
+    public function test_course_creation_replay_is_rejected(): void
+    {
+        [$id,,, $token,,, $switch, $db, $trip] = $this->bookingFixture();
+        $switch($token);
+        $payload = ['reference_creation'=>'retry-123'] + $this->stops + $trip;
+        $this->postJson('/api/courses', $payload)->assertCreated()->assertJsonMissingPath('data.reference_creation');
+        $this->postJson('/api/courses', $payload)->assertStatus(409);
+        $this->postJson('/api/courses', ['nomCourse'=>'Changed'] + $payload)->assertStatus(409);
+        $this->assertSame(1, $db::table('courses')->whereNotNull('reference_creation')->count());
+    }
+
+    public function test_mobile_list_volume(): void
+    {
+        [$id,,, $token,,, $switch, $db] = $this->bookingFixture();
+        $switch($token);
+        $parcelId = $this->postJson('/api/colis', [
+            'payeur'=>'destinataire', 'Idsuccursale_destination'=>$this->stops['Idsuccursale_arrivee'],
+            'Idsuccursale'=>$this->stops['Idsuccursale'], 'nomExpediteur'=>'Alice', 'TelephoneExpedit'=>'123456',
+            'nomDestinateur'=>'Bob', 'Poids'=>2.5, 'methode_calcul_prix'=>'poids', 'tarif_kg'=>200, 'reference'=>'parcel-a',
+        ])->assertCreated()->json('data.Idcolis');
+        $trip = (array) $db::table('courses')->where('Idcource',$id)->first();
+        $parcel = (array) $db::table('colis')->where('Idcolis',$parcelId)->first();
+        foreach (array_chunk(range(1001,3000), 15) as $ids) {
+            $rows = [];
+            foreach ($ids as $i) {
+                $rows['courses'][] = ['Idcource'=>$i] + $trip;
+                $rows['passagers'][] = ['Idcource'=>$i,'Idagence'=>$trip['Idagence'],'nomPassager'=>'Test','tarif_paye'=>100,'tarif_unitaire'=>100];
+                $rows['colis'][] = ['Idcolis'=>$i,'CodeColis'=>"TEST-$i",'reference'=>"parcel-$i"] + $parcel;
+                $rows['courses_colis'][] = ['Idcolis'=>$i,'Idcource'=>$i,'date_transport'=>now()];
+            }
+            foreach ($rows as $table=>$batch) {
+                $db::table($table)->insert($batch);
+            }
+        }
+        foreach (['courses?reservation=1','courses?page=50','colis?page=50'] as $path) {
+            $db::flushQueryLog();
+            $db::enableQueryLog();
+            try {
+                $start = hrtime(true);
+                $response = $this->getJson("/api/$path&compact=1")->assertOk()->assertJsonCount(20,'data.data');
+                $elapsed = (hrtime(true)-$start)/1e6;
+                $count = count($db::getQueryLog());
+                if (getenv('MOTOKA_PROFILE')) {
+                    fprintf(STDERR, "%s %.1f ms %d SQL %d bytes\n", $path, $elapsed, $count, strlen($response->getContent()));
+                }
+                $this->assertLessThan(20, $count);
+            } finally {
+                $db::disableQueryLog();
+            }
+        }
+    }
+
     private function bookingFixture(): array
     {
         $this->putJson('/api/admin/chauffeurs/'.$this->driver->id, $this->permit)->assertOk();
@@ -808,6 +904,30 @@ class DriverTest extends TestCase
             $this->withToken($token);
         };
         return [$id,$day,$root,$adminToken,$one,$two,$switch,$db,$trip,$credentials,$data];
+    }
+
+    public function test_arrival_branch_gets_totals_without_origin_booking_records(): void
+    {
+        [$id,$day,$root,$adminToken,$one,$two,$switch]=$this->bookingFixture();
+        $switch($one);
+        $booking=$this->postJson("$root/reservations",['voyage'=>$id,'reference'=>'branch-check-01',
+            'sieges'=>[1],'noms'=>['Test voyageur confidentiel'],'tarif_cdf'=>12500])->assertCreated()->json('id');
+        foreach (['Idsuccursale','Idsuccursale_arrivee'] as $key) {
+            $user=User::factory()->create(['role_enum'=>'adminSuccursale','est_actif'=>true,
+                'Idagence'=>$this->admin->Idagence,'Idsuccursale'=>$this->stops[$key]]);
+            $switch($user->createToken('session')->plainTextToken);
+            $detail=$this->getJson("/api/courses/$id")->assertOk();
+            $list=$this->getJson('/api/courses')->assertOk();
+            if ($key==='Idsuccursale') {
+                $detail->assertJsonPath('data.passagers.0.Idpassager',$booking);
+                $list->assertJsonPath('data.data.0.passagers.0.Idpassager',$booking);
+                $this->getJson("/api/passagers/$booking")->assertOk();
+            } else {
+                $detail->assertJsonPath('data.bilan_actuel.en_attente',1)->assertJsonMissingPath('data.passagers');
+                $list->assertJsonMissingPath('data.data.0.passagers');
+                $this->getJson("/api/passagers/$booking")->assertNotFound();
+            }
+        }
     }
 
     public function test_traveller_rewards(): void

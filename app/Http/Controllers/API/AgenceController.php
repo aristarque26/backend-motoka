@@ -126,6 +126,7 @@ class AgenceController extends Controller
     public function registrationCode(Request $request)
     {
         $email = Str::lower(trim($request->validate(['admin_email'=>'required|string|email|max:255'])['admin_email']));
+        \App\Services\CodeMail::ensureAvailable();
         $plan = Abonnement::where('slug', 'starter')->first();
         abort_unless($plan, 503, 'Offre Starter indisponible.');
         $key = $this->registrationKey($email);
@@ -138,7 +139,7 @@ class AgenceController extends Controller
         } catch (\Throwable $failure) {
             Cache::forget($key);
             Cache::forget($key.':cooldown');
-            report($failure);
+            logger()->error('Échec de livraison du code de création Motoka.', ['type'=>get_class($failure)]);
             return response()->json(['message'=>'Impossible d’envoyer le code.'], 503);
         }
         return ['plan'=>$plan->only(['nomAgence','prix_mensuel','prix_annuel','devise','max_succursales','max_vehicules','max_utilisateurs'])];

@@ -23,6 +23,7 @@ class Course extends Model
     protected $keyType = 'int';
 
     protected $fillable = [
+        'reference_creation',
         'nomCourse', 'publiee', 'marge_guichet',
         'type_course',
         'Iditinerary',
@@ -61,7 +62,7 @@ class Course extends Model
         return $this->belongsTo(Succursale::class, 'Idsuccursale_arrivee', 'Idsuccursale');
     }
 
-    protected $hidden = ['bilan_cloture','commission_salarie','depart_reference','arrivee_reference'];
+    protected $hidden = ['reference_creation','bilan_cloture','commission_salarie','depart_reference','arrivee_reference'];
 
     protected $casts = [
         'bilan_cloture'=>'array',

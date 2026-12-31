@@ -310,7 +310,7 @@ class CourseControlleur extends Controller
                 $query->where('Idchauffeur', $request->chauffeur_id);
             }
 
-            if ($user->role_enum === 'chauffeur') {
+            if (in_array($user->role_enum,['chauffeur','adminSuccursale'],true)) {
                 $query->without(['passagers', 'passagers.colis']);
             }
             if ($request->filled('q')) {
@@ -332,6 +332,9 @@ class CourseControlleur extends Controller
                 $query->withSeatAvailability();
             }
             $courses = $query->latest('departureTime')->latest('Idcource')->paginate(20);
+            if ($user->role_enum==='adminSuccursale' && !$request->boolean('compact')) {
+                $courses->getCollection()->where('Idsuccursale',$user->Idsuccursale)->load('passagers.colis');
+            }
             if ($availability) {
                 $courses->through(function ($trip) {
                     $trip->places_libres = $trip->availableSeats();
@@ -361,6 +364,14 @@ class CourseControlleur extends Controller
             $user = $request->user();
 
             $data = $this->fields($request, true);
+            if ($request->has('reference_creation')) {
+                $request->validate(['reference_creation' => 'required|string|alpha_dash:ascii|max:64']);
+                $reference = $user->getKey().'-'.$request->input('reference_creation');
+                $user->newQuery()->whereKey($user->getKey())->lockForUpdate()->firstOrFail();
+                abort_if(Course::where('reference_creation', $reference)->lockForUpdate()->exists(),
+                    409, 'Course déjà enregistrée. Actualisez la liste avant toute nouvelle saisie.');
+                $data['reference_creation'] = $reference;
+            }
             abort_if($user->role_enum === 'dispatcher' && ($data['statut_enum'] ?? null) === 'en_cours', 403);
             if ($user->role_enum === 'superAdmin') {
                 $data += $request->validate(['Idagence' => 'required|integer|exists:agences,Idagence']);
@@ -470,6 +481,10 @@ class CourseControlleur extends Controller
             } elseif ($course->statut_enum !== 'annulee') {
                 $course->makeVisible('bilan_cloture');
                 $course->bilan_actuel = app(TripReconciliation::class)->report($course);
+            }
+            if ($user->role_enum==='adminSuccursale' && $course->Idsuccursale!==$user->Idsuccursale) {
+                // La confirmation d’arrivée utilise uniquement le bilan agrégé.
+                $course->unsetRelation('passagers');
             }
             return response()->json([
                 'success' => true,

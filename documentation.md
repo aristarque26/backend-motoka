@@ -1139,3 +1139,54 @@ Utiliser un jeton voyageur sur `/api/voyageur/fidelite/alertes`. GET et PATCH re
 - `data` contient au maximum 30 alertes. Chaque entrée comporte id, type, agence, message, date (ISO UTC ou null pour les états courants) et lu. Les alertes non lues sont prioritaires, puis les expirations. L’identifiant est opaque pour le client.
 - Un PATCH partiel comme `{"preferences":{"proche":false,"gain":true}}` préserve les autres catégories. Les clés admises sont gain, disponible, proche, expiration, utilisation et restitution.
 - Pour signaler une lecture, envoyer en PATCH `{"lus":["gain-15"]}` en reprenant les identifiants reçus, au plus 30 par requête. Les 200 derniers identifiants signalés sont conservés sur le compte. Les deux modifications peuvent être combinées.
+
+## O1 — Accès aux courses et aux billets
+
+Pour une course entrante, la succursale d’arrivée peut suivre la course et confirmer l’arrivée. Les réponses de `GET /api/courses` et `GET /api/courses/{id}` omettent la relation `passagers` si la succursale du compte est uniquement celle d’arrivée. Le détail conserve le bilan agrégé nécessaire à la clôture. La succursale de départ conserve sa billetterie. Le filtre `reservation=1` limite les résultats aux départs du guichet.
+
+Côté client, vérifier le rôle et la succursale avant d’afficher les actions de billetterie. Une relation absente ne permet pas de conclure que le véhicule est vide. Isoler les données en cache par compte, rôle, agence et succursale. Sur une réponse 401, 403 ou 404, masquer les données précédentes de la course. Les notifications dont la destination ne correspond plus aux droits du compte restent consultables sous forme de texte.
+
+## O2 — Contrôle des règlements et rapprochement de caisse
+
+Le mobile communique au serveur le montant net déjà payé et le numéro du dernier reçu lors des paiements et remboursements de billets et colis. Un changement depuis l’ouverture du dossier entraîne un refus et une actualisation. Après une réponse incertaine, vérifier le reçu associé à la référence avant de saisir une autre opération.
+
+Le serveur vérifie la concordance entre les reçus et les montants enregistrés. Pour un billet, il vérifie également les affectations par siège. Pour un colis, la reprise d’un ancien paiement est incluse dans le solde sans créer un nouvel encaissement. En cas d’écart persistant, rapprocher les justificatifs et les reçus. Aucune correction automatique des écritures historiques.
+
+La caisse suit les mouvements selon leur date et leur mode de paiement. Le bilan de clôture de la course conserve les montants connus lors de la confirmation. Un paiement ultérieur actualise le bilan courant. La part agence ventilée à la clôture ne constitue pas un deuxième mouvement de caisse. Les commissions déjà comprises dans le salaire ne sont pas à ressaisir comme dépense.
+
+Aucune migration supplémentaire pour O2.
+
+### Intégration des guichets web et mobile
+
+Sur `POST /api/passagers/{id}/reglements` et `POST /api/colis/{id}/reglements`, envoyer les deux valeurs affichées lors de la confirmation.
+
+| Champ | Valeur |
+|---|---|
+| `paye_avant` | Net déjà payé sur tout le dossier en centimes, même si le règlement vise un seul siège. Pour les colis, utiliser `paye_centimes`, reprise comprise. |
+| `dernier_recu` | Identifiant maximal des reçus de ce dossier, ou 0 si aucun reçu. Ce numéro change même si une opération inverse rétablit le même solde. |
+
+Lire l’historique avec GET sur le même chemin. Ne pas interpréter un échec de lecture comme une liste vide. Pour l’émission initiale au guichet, transmettre les deux valeurs à 0 et `total_attendu` en centimes après réduction. La vérification du dossier reste active pour les anciens clients. Pour compatibilité, le contrôle d’obsolescence ne compare que les champs fournis. Le champ `paye_avant` reste obligatoire sur les colis.
+
+En cas de réponse perdue, réutiliser la référence et les montants de la tentative initiale. Le serveur reconnaît le reçu déjà créé avant de comparer le solde. Pour une nouvelle référence, un état périmé ou une incohérence comptable déclenche une réponse 409. Recharger les données puis faire confirmer tout nouveau mouvement par l’agent.
+
+## O3 — Listes de courses et de colis
+
+Les routes GET /api/courses et GET /api/colis conservent leur contrat. Utiliser `compact=1` et `page` pour obtenir des pages de 20 lignes. Une réponse tronquée ne vaut pas une page vide. Conserver les résultats déjà chargés pendant une panne transitoire et proposer une nouvelle tentative pour la page en échec.
+
+Sur mobile, la première page visible se synchronise toutes les 30 secondes pour les courses et toutes les 20 secondes pour les colis. Après chargement de plusieurs pages, tirer la liste vers le bas pour la rafraîchir. Au retour sur l’écran, les données sont relues si elles datent de plus de 10 secondes pour une page ou de 60 secondes pour plusieurs pages. Les invalidations après modification restent prioritaires.
+
+Déploiement Laravel via `php artisan migrate`. Le test `php artisan test --filter=test_mobile_list_volume` vérifie le nombre de lignes et de requêtes SQL sur une base de test isolée avec 2 001 courses et 2 001 colis. Définir `MOTOKA_PROFILE=1` pour afficher les durées et la taille des réponses.
+
+## O4 — Reprise après une coupure
+
+Pour POST /api/courses, transmettre `reference_creation` (facultative, 64 caractères ASCII au maximum, lettres, chiffres, tiret ou soulignement). Réutiliser la même valeur pour toute nouvelle tentative du même formulaire. Si cet utilisateur a déjà enregistré la course avec cette référence, le serveur répond 409. Consulter la liste avant de créer un autre trajet. Appliquer la migration 000025 avant de déployer le mobile.
+
+Le mobile détecte les échecs réseau et les réponses 502, 503 et 504 pour les comptes connectés au journal. Il vérifie /me au retour au premier plan et toutes les 30 secondes au premier plan. La consultation des listes et détails déjà ouverts repose sur le cache en mémoire de la session (30 minutes après fermeture de l’écran). Seuls les trajets explicitement téléchargés sont disponibles après redémarrage dans le journal.
+
+En cas de coupure, garder les formulaires ouverts. Les créations et les règlements ne sont jamais envoyés automatiquement au retour du réseau. Vérifier les reçus et le solde avant toute nouvelle tentative. Les dépenses et les signalements enregistrés dans le journal suivent leur procédure de synchronisation habituelle.
+
+## P2 — Livraison des codes
+
+En production, `POST /api/register-agence/code` et `POST /api/mot-de-passe/code` renvoient HTTP 503 si le transport configuré enregistre les messages dans les journaux ou en mémoire, même en secours. Le client doit indiquer que le service est indisponible.
+
+Pour la création d’agence, une erreur de transport déclenche HTTP 503 et invalide le code. Pour la récupération, HTTP 202 signifie que la demande est acceptée. Le même message est renvoyé pour une adresse connue ou inconnue. En cas d’échec de livraison différée, le code est invalidé et la limitation de 60 secondes reste active. Aucun code ne figure dans la réponse.

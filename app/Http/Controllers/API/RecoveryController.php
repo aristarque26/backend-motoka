@@ -37,8 +37,7 @@ final class RecoveryController
     public function send(Request $request)
     {
         [$class, $email, $key] = $this->target($request);
-        abort_if(app()->isProduction() && in_array(config('mail.default'), ['log','array']), 503,
-            'Envoi des e-mails indisponible.');
+        \App\Services\CodeMail::ensureAvailable();
         abort_unless(Cache::add($key.':cooldown', true, 60), 429, 'Attendez une minute avant de demander un autre code.');
         // Defer the account lookup and delivery until after the public response.
         \Illuminate\Support\defer(function () use ($class, $email, $key) {
@@ -53,6 +52,10 @@ final class RecoveryController
                 Mail::raw("Votre code Motoka est $code pour réinitialiser le mot de passe de votre espace $space. Il expire dans 10 minutes. Ne le communiquez à personne. Si vous n’avez rien demandé, ignorez cet e-mail.",
                     fn ($mail) => $mail->to($account->email)->subject("Motoka · Récupération du compte $space"));
             } catch (\Throwable $error) {
+                // Keep the same public cooldown for registered and unknown addresses.
+                if ((Cache::get($key)['hash'] ?? null) === $entry['hash']) {
+                    Cache::forget($key);
+                }
                 logger()->error('Échec de livraison du code de récupération Motoka.', ['type'=>get_class($error)]);
             }
         });
